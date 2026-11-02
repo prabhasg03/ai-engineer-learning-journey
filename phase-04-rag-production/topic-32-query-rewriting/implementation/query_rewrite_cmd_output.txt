@@ -1,0 +1,107 @@
+﻿> C:\Python312\python.exe query_rewrite.py
+Topic 32 - query rewriting, expansion, and HyDE
+documents=24 queries=10 (4 conversational, 3 underspecified, 3 adversarial)
+
+quality (top-5, fixed BM25+dense+RRF retrieval for every row):
+  baseline (raw turn)      hit@5=0.400  MRR=0.350
+  standalone               hit@5=0.700  MRR=0.700
+  standalone + multi-query hit@5=1.000  MRR=0.933
+  HyDE (unguarded)         hit@5=0.900  MRR=0.800
+  full guarded pipeline    hit@5=1.000  MRR=0.950
+
+by query family:
+  pipeline                         conversational         underspecified            adversarial
+  baseline (raw turn)           hit=0.25 mrr=0.12      hit=0.00 mrr=0.00      hit=1.00 mrr=1.00
+  standalone                    hit=1.00 mrr=1.00      hit=0.00 mrr=0.00      hit=1.00 mrr=1.00
+  standalone + multi-query      hit=1.00 mrr=1.00      hit=1.00 mrr=0.78      hit=1.00 mrr=1.00
+  HyDE (unguarded)              hit=1.00 mrr=1.00      hit=1.00 mrr=0.83      hit=0.67 mrr=0.50
+  full guarded pipeline         hit=1.00 mrr=1.00      hit=1.00 mrr=0.83      hit=1.00 mrr=1.00
+
+per-query answer rank ('-' = not in top 5):
+  query        family           raw  stand  multi  hyde  full
+  c-cert       conversational      2     1     1     1     1
+  c-index      conversational      -     1     1     1     1
+  c-backup     conversational      -     1     1     1     1
+  c-webhook    conversational      -     1     1     1     1
+  h-throttle   underspecified      -     -     3     2     2
+  h-duplicate  underspecified      -     -     1     1     1
+  h-shield     underspecified      -     -     1     1     1
+  x-code       adversarial         1     1     1     -     1
+  x-negation   adversarial         1     1     1     2     1
+  x-short      adversarial         1     1     1     1     1
+
+rewrite policy on the raw turn (pipelines re-plan after standalone-ification):
+  c-cert       none     keyword query: not enough context to expand
+  c-index      none     keyword query: not enough context to expand
+  c-backup     none     keyword query: not enough context to expand
+  c-webhook    none     keyword query: not enough context to expand
+  h-throttle   expand+hyde natural-language query
+  h-duplicate  expand+hyde natural-language query
+  h-shield     expand+hyde natural-language query
+  x-code       none     identifier query: expansion dilutes the exact key
+  x-negation   none     negation: paraphrases may flip polarity
+  x-short      none     keyword query: not enough context to expand
+
+standalone rewrites (accepted/rejected and why):
+  c-cert: How long does it take?
+    -> signing certificate saml sso: How long does it take?
+    accept  drift=0.00  within guards
+  c-index: Is there a cheaper one?
+    -> pgvector index uses less memory large corpus: Is there a cheaper one?
+    accept  drift=0.00  within guards
+  c-backup: And how long are they kept?
+    -> backups: And how long are they kept?
+    accept  drift=0.00  within guards
+  c-webhook: Does it ever give up?
+    -> webhook delivery: Does it ever give up?
+    accept  drift=0.00  within guards
+
+expansion and the drift guard:
+  h-throttle: client keeps getting rejected when it calls the API too often
+    accept  drift=0.33  expansion within bounds
+      candidate: client repeatedly rejected when it calls the API too often
+    accept  drift=0.18  expansion within bounds
+      candidate: client keeps getting throttled when it calls the API too often
+    accept  drift=0.15  expansion within bounds
+      candidate: client keeps getting rejected when it calls the API rate limit
+  x-code: ERR_42P01
+    policy declines expansion (identifier query: expansion dilutes the exact key); guard alone would accept 2
+    accept  drift=0.00  expansion within bounds
+      candidate: documentation for err_42p01
+    accept  drift=0.00  expansion within bounds
+      candidate: err_42p01 causes and fixes
+  x-negation: Which plan does not include SSO?
+    policy declines expansion (negation: paraphrases may flip polarity); guard alone would accept 0
+    reject  drift=1.00  dropped negation; polarity may have flipped
+      candidate: plan include sso
+    reject  drift=1.00  dropped negation; polarity may have flipped
+      candidate: documentation for plan include sso
+    reject  drift=1.00  dropped negation; polarity may have flipped
+      candidate: plan include sso causes and fixes
+  x-short: hnsw.ef_search
+    policy declines expansion (keyword query: not enough context to expand); guard alone would accept 2
+    accept  drift=0.00  expansion within bounds
+      candidate: documentation for hnsw.ef_search
+    accept  drift=0.00  expansion within bounds
+      candidate: hnsw.ef_search causes and fixes
+
+HyDE: the hypothesis is a retrieval probe, never evidence:
+  h-throttle: accept  drift=0.00  anchors preserved
+    hypothetical: The API enforces a per-token rate limit. When a client exceeds the limit the server responds with HTTP 429 and...
+  x-code: accept  drift=0.00  anchors preserved
+    hypothetical: err_42p01 is described in the documentation....
+
+PII is scrubbed before any rewrite leaves the process:
+  sent: My email is [EMAIL] and my card is [CARD], why is login failing?
+  redacted kinds: ['EMAIL', 'CARD']
+
+latency admission (p95, from the stage table):
+  standalone               p95=   444 ms  budget=800 ms  fits
+  standalone + multi-query p95=  1144 ms  budget=800 ms  over budget -> fall back
+  HyDE                     p95=  1556 ms  budget=800 ms  over budget -> fall back
+  300 ms budget: HyDE used=False, fallback text='raw query'
+
+prompt contracts (the deterministic stand-ins approximate these):
+  standalone: Rewrite the user's latest message as a single standalone search query.
+  expansion : Write {n} alternative search queries for the user's question.
+  hyde      : Write a short passage that answers the question below, as if it were an
