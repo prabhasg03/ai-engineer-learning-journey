@@ -1,0 +1,86 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sourceline"
+version = "1.0.0"
+description = "A production-grade, hand-written RAG service over a dense technical corpus"
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [
+    { name = "Repository Author" }
+]
+license = { text = "MIT" }
+keywords = ["rag", "fastapi", "pgvector", "psycopg", "resilience", "evaluation"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Framework :: FastAPI",
+    "Operating System :: OS Independent",
+]
+
+# Production Core Dependencies (No high-level RAG frameworks or ORMs)
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.5.0",
+    "psycopg[binary]>=3.2.0",
+    "psycopg-pool>=3.2.0",
+    "httpx>=0.27.0",
+    "tiktoken>=0.7.0",
+]
+
+# Development, Testing, and Evaluation Extras
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.6.0",
+    "mypy>=1.11.0",
+    "prometheus-client>=0.20.0",
+]
+
+# Tool Configurations
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+src = ["src"]
+
+[tool.ruff.lint]
+# Select Pyflakes (F), E/W (Code style errors/warnings), isort (I), PEP8-naming (N), upgrade (UP)
+select = ["E", "F", "I", "N", "W", "UP"]
+# E501 duplicates the formatter: `ruff format` wraps code to line-length, while long docstrings,
+# URLs, and single-token strings cannot be wrapped without making them worse. CI runs both.
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["sourceline"]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+strict_optional = true
+
+[[tool.mypy.overrides]]
+module = ["psycopg_pool.*", "prometheus_client.*", "tiktoken.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = [
+    "unit: Pure operational logic tests running entirely offline without external resources",
+    "integration: Database or filesystem repository validations requiring real storage contexts",
+    "contract: API route boundary schema and HTTP error envelope validations",
+    "chaos: Fault-injection paths covering circuit breakers, provider drops, and timeouts",
+    "e2e: Complete flow validations traversing from corpus seeding through citation resolution",
+]
