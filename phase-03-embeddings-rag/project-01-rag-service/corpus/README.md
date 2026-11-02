@@ -20,13 +20,16 @@ snapshot for container builds.
 | Markdown documents | 38 |
 | Words | 83,348 |
 | Raw size | ~594 KB |
-| Approx. tokens | ~105k–115k |
-| Expected chunks | ~300–380 (after chunking) |
+| Approx. tokens | ~105k–115k (raw text) |
+| Chunks (M2 chunker) | 681 (129,725 chunks tokens; 39 flagged oversized) |
+| Chunk size | p50 148 tokens, p95 430, max 672 |
 | Language | English (technical) |
 | Encoding | UTF-8 |
 
-The ingester's report is authoritative. If a note is added or removed, update this table, the README,
-and the evaluation labels after re-ingest. Do not let the docs claim a stale count.
+The ingester's report is authoritative. The chunk counts above are the measured output of the
+`markdown-h2-v1` chunker over the current checkout (2026-11-02); re-run discovery/chunking and update
+this table if the corpus changes. If a note is added or removed, also update the README and the
+evaluation labels after re-ingest. Do not let the docs claim a stale count.
 
 ---
 
