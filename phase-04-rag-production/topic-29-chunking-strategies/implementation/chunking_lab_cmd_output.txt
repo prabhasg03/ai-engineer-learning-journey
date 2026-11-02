@@ -1,0 +1,36 @@
+﻿> C:\Python312\python.exe chunking_lab.py
+Topic 29 - chunking strategies compared on the same corpus
+documents=4 characters=6481 (~1621 tokens)
+
+strategy     size chunks avg_tok p95  hit@5    MRR   mid-cut table fence
+fixed         300     23    70.5     75    0.750  0.656      19     0      0
+fixed         600     13   124.7    150    1.000  0.938       9     0      0
+fixed        1200      8   202.6    300    1.000  0.938       4     0      0
+recursive     300     28    58.3     74    1.000  0.771       0     0      0
+recursive     600     15   108.5    148    1.000  0.812       0     0      0
+recursive    1200      8   203.0    297    1.000  0.875       0     0      0
+semantic      300     35    46.7     73    0.750  0.542       2     0      0
+semantic      600     26    62.7    121    0.875  0.688       1     0      0
+semantic     1200     26    62.7    121    0.875  0.688       1     0      0
+structural    300     35    46.5     76    1.000  0.792       0     0      0
+structural    600     31    53.0     90    1.000  0.854       0     0      0
+structural   1200     31    53.0     90    1.000  0.854       0     0      0
+
+best by hit-rate/MRR on this fixture: fixed @ 1200 chars
+
+per-query ranks at the best setting:
+  q-standard-window  rank=1 hit=True top=returns:fixed:00
+  q-phone-window     rank=1 hit=True top=returns:fixed:00
+  q-exclusions       rank=1 hit=True top=returns:fixed:00
+  q-damage           rank=1 hit=True top=returns:fixed:00
+  q-battery          rank=1 hit=True top=warranty:fixed:00
+  q-refund           rank=2 hit=True top=returns:fixed:01
+  q-error            rank=1 hit=True top=api:fixed:00
+  q-idempotency      rank=1 hit=True top=api:fixed:00
+
+recommendation: structural - Tables/code need atomic boundaries; heading paths preserve citation context.
+flip conditions:
+  - query mix shifts from factoid to broad synthesis -> larger structural/page chunks
+  - corpus becomes unstructured prose -> test semantic or recursive
+  - table/code content appears -> structural; fixed windows will sever it
+  - embedding window shrinks -> re-run the size sweep; a semantic chunk can still overflow
