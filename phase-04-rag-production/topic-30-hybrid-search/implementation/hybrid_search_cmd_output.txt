@@ -1,0 +1,67 @@
+﻿> C:\Python312\python.exe hybrid_search.py
+Topic 30 - hybrid search on a shared corpus
+documents=16 queries=12 (6 identifier, 6 paraphrase)
+
+overall (top-5):
+  bm25           hit@5=0.833  MRR=0.722
+  dense          hit@5=0.917  MRR=0.669
+  hybrid-rrf     hit@5=1.000  MRR=0.958
+  hybrid-score   hit@5=0.917  MRR=0.875
+  routed         hit@5=1.000  MRR=0.958
+
+by query family (this is the table that justifies fusion):
+  retriever       identifier hit  identifier MRR  paraphrase hit  paraphrase MRR
+  bm25                     1.000           1.000           0.667           0.444
+  dense                    0.833           0.464           1.000           0.875
+  hybrid-rrf               1.000           1.000           1.000           0.917
+  hybrid-score             1.000           1.000           0.833           0.750
+  routed                   1.000           1.000           1.000           0.917
+
+per-query rank (lower is better; '-' = not in top 5):
+  query        family       bm25  dense   rrf  score
+  i-err        identifier      1     3     1     1
+  i-invoice    identifier      1     4     1     1
+  i-429        identifier      1     -     1     1
+  i-hmac       identifier      1     5     1     1
+  i-halfvec    identifier      1     1     1     1
+  i-sso        identifier      1     1     1     1
+  p-memory     paraphrase      3     1     2     2
+  p-pause      paraphrase      3     4     1     -
+  p-repeat     paraphrase      1     1     1     1
+  p-shield     paraphrase      1     1     1     1
+  p-replay     paraphrase      -     1     1     1
+  p-walk       paraphrase      -     1     1     1
+
+why hybrid: the two blind spots, with evidence
+
+  query i-429: 429
+    query: 429
+    query_type: identifier
+    recommended: bm25
+    bm25: [('rate-limits', 2.3309)]
+    dense: [('security', 0.3714), ('pagination', 0.3293), ('postgres-errors', 0.2309)]
+    hybrid: [('rate-limits', 0.0164), ('security', 0.0164), ('pagination', 0.0161)]
+
+  query p-pause: What should clients do when a service tells them to pause?
+    query: What should clients do when a service tells them to pause?
+    query_type: natural_language
+    recommended: hybrid-rrf
+    bm25: [('incident-response', 2.3637), ('pagination', 2.0076), ('rate-limits', 1.8404)]
+    dense: [('support-onboarding', 0.15), ('api-overview', 0.078), ('postgres-errors', 0.077)]
+    hybrid: [('rate-limits', 0.0315), ('incident-response', 0.0164), ('support-onboarding', 0.0164)]
+
+  query p-memory: Which index approach suits a machine with little working storage?
+    query: Which index approach suits a machine with little working storage?
+    query_type: natural_language
+    recommended: hybrid-rrf
+    bm25: [('pgvector-hnsw', 4.4483), ('data-retention', 3.224), ('pgvector-ivfflat', 1.721)]
+    dense: [('pgvector-ivfflat', 0.2396), ('pgvector-hnsw', 0.1656), ('pagination', 0.0304)]
+    hybrid: [('pgvector-hnsw', 0.0325), ('pgvector-ivfflat', 0.0323), ('data-retention', 0.0161)]
+
+query routing (a policy, not a model):
+  identifier         -> bm25
+  exact_phrase       -> bm25
+  keyword            -> bm25
+  natural_language   -> hybrid-rrf
+
+[exit code = 0]
