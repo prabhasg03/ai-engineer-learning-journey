@@ -1,0 +1,3 @@
+{"id": "smoke-1", "question": "How does HNSW trade recall for speed?", "kind": "retrieval", "gold_doc_id": "phase-03-embeddings-rag/topic-25-pgvector/notes.md", "gold_chunk_ids": [], "filters": {}, "abstain_expected": false}
+{"id": "smoke-2", "question": "What is the embedding model used by the service?", "kind": "retrieval", "gold_doc_id": "phase-03-embeddings-rag/topic-25-pgvector/notes.md", "gold_chunk_ids": [], "filters": {}, "abstain_expected": false}
+{"id": "smoke-3", "question": "What is the capital of France?", "kind": "unanswerable", "gold_doc_id": "", "gold_chunk_ids": [], "filters": {}, "abstain_expected": true}
