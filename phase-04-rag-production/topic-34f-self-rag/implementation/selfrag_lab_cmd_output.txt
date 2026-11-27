@@ -1,0 +1,115 @@
+==============================================================================
+TOPIC 34f - SELF-RAG LAB
+==============================================================================
+
+1. Corpus and query mix
+   chunks:  9
+   queries: 13
+   kinds:   {'no-retrieval': 4, 'retrieval': 5, 'weak-retrieval': 1, 'broad-retrieval': 1, 'unsupported': 1, 'unanswerable': 1}
+
+2. Decide to retrieve
+   math       retrieve=no  no-retrieval
+   capital    retrieve=no  no-retrieval
+   rag-def    retrieve=no  no-retrieval
+   greeting   retrieve=no  no-retrieval
+   sev1       retrieve=yes retrieval
+   sev2       retrieve=yes retrieval
+   backup     retrieve=yes retrieval
+   mfa        retrieve=yes retrieval
+   audit      retrieve=yes retrieval
+   customer   retrieve=yes weak-retrieval
+   access     retrieve=yes broad-retrieval
+   gdpr       retrieve=yes unsupported
+   ceo        retrieve=yes unanswerable
+
+3. Always-retrieve baseline
+   math       answer               OK       grounded=no  ret=1 tok=  65
+   capital    answer               OK       grounded=no  ret=1 tok=  65
+   rag-def    answer               OK       grounded=no  ret=1 tok=  71
+   greeting   answer               OK       grounded=no  ret=1 tok=  71
+   sev1       answer               OK       grounded=yes ret=1 tok=  68
+   sev2       answer               OK       grounded=yes ret=1 tok=  68
+   backup     answer               OK       grounded=yes ret=1 tok=  65
+   mfa        answer               OK       grounded=yes ret=1 tok=  70
+   audit      answer               OK       grounded=yes ret=1 tok=  68
+   customer   no-answer            WRONG    grounded=no  ret=1 tok=  71
+   access     answer               OK       grounded=yes ret=1 tok=  67
+   gdpr       answer               OK       grounded=no  ret=1 tok=  73
+   ceo        no-answer            WRONG    grounded=no  ret=1 tok=  65
+   correct: 11/13, grounded correct: 6/13, retrieval calls: 13, avg tokens: 68.2
+
+4. Self-RAG
+   math       answer_parametric    OK       grounded=no  ret=0 tok=   0
+   capital    answer_parametric    OK       grounded=no  ret=0 tok=   0
+   rag-def    answer_parametric    OK       grounded=no  ret=0 tok=   0
+   greeting   answer_parametric    OK       grounded=no  ret=0 tok=   0
+   sev1       answer_evidence      OK       grounded=yes ret=1 tok=  22
+   sev2       answer_evidence      OK       grounded=yes ret=1 tok=  21
+   backup     answer_evidence      OK       grounded=yes ret=1 tok=  25
+   mfa        answer_evidence      OK       grounded=yes ret=1 tok=  24
+   audit      answer_evidence      OK       grounded=yes ret=1 tok=  28
+   customer   answer_evidence      OK       grounded=yes ret=2 tok=  19
+   access     answer_evidence      OK       grounded=yes ret=1 tok=  67
+   gdpr       abstain              ABSTAIN  grounded=no  ret=2 tok=   0
+   ceo        abstain              ABSTAIN  grounded=no  ret=1 tok=   0
+   correct: 11/13, grounded correct: 7/13, abstained: 2, retrieval calls: 11, avg tokens: 15.8
+
+5. Critique traces
+   [customer] answer_evidence
+      retrieve  top 3 chunks
+      critique  [IsRel] acme-policy::sev1-response=irrelevant, acme-policy::sev2-response=irrelevant, acme-policy::data-retention=irrelevant
+      rewrite   retry with: how within hours must we notify notice customer about an incident
+      critique  [IsRel] acme-runbook::incident-communications=relevant, acme-policy::sev2-response=irrelevant, acme-security::access-review=irrelevant
+      generate  source=evidence text='Customer notice is sent within 72 hours.'
+      critique  [IsSup]=full [IsUse]=4
+      answer    supported and useful
+   [access] answer_evidence
+      retrieve  top 3 chunks
+      critique  [IsRel] acme-security::access-review=relevant, acme-policy::data-retention=relevant, acme-runbook::privileged-access=relevant
+      generate  source=evidence text='Access reviews happen quarterly. Managers approve every entitlement. Orphaned accounts are disabled within 24 hours. Audit logs are kept for 7 years. Application logs are kept for 90 days. Debug logs are kept for 30 days. Access logs are kept for 1 year. Privileged access is reviewed quarterly by the security team. Temporary exceptions expire after 30 days and require manager approval. All privileged sessions require MFA.'
+      critique  [IsSup]=full [IsUse]=4
+      answer    supported and useful
+   [gdpr] abstain
+      retrieve  top 3 chunks
+      critique  [IsRel] acme-policy::data-retention=irrelevant, acme-policy::vendor-approval=irrelevant, acme-policy::sev2-response=irrelevant
+      rewrite   retry with: what is the gdpr data transfer mechanism for eu customer
+      critique  [IsRel] acme-policy::data-retention=irrelevant, acme-runbook::incident-communications=irrelevant, acme-policy::sev2-response=irrelevant
+      generate  parametric fallback source=parametric text='Standard Contractual Clauses'
+      critique  [IsSup]=none [IsUse]=4
+      abstain   no retrieved evidence supports the answer
+   [ceo] abstain
+      retrieve  top 3 chunks
+      critique  [IsRel] acme-policy::sev2-response=irrelevant, acme-runbook::backups=irrelevant, acme-runbook::incident-communications=irrelevant
+      generate  parametric fallback source=none text=''
+      critique  [IsSup]=none [IsUse]=1
+      abstain   no retrieved evidence supports the answer
+
+6. Delta
+   correct:          11/13 -> 11/13
+   grounded correct: 6/13 -> 7/13
+   unsupported:      5/13 -> 4/13
+   wrong:            2/13 -> 0/13
+   abstained:        0/13 -> 2/13
+   retrieval calls:  13 -> 11
+   context tokens:   68.2 -> 15.8 per query
+
+7. Cost and latency
+   always-retrieve: $0.0024 total, $0.0002/correct, 9 ms/query
+   self-rag:        $0.0016 total, $0.0001/correct, 32 ms/query
+
+8. When self-critique flips an answer to abstention
+   - the model knows a fact but no retrieved passage supports it
+   - the question has no answer in the corpus
+   - the passage is relevant but the answer shape does not match
+   - the answer would be useful but is only partially supported
+   The flip is the point: an unsupported true answer is still a
+   grounding failure, and a confident wrong answer is worse.
+
+9. What Self-RAG does not fix
+   - a retrieval corpus that is missing the needed document
+   - a critique model that shares the generator's blind spots
+   - a query that is ambiguous about what the user wants
+   - multi-hop answers that need several passages and a plan
+   - latency-sensitive products that cannot afford extra tokens
+
+==============================================================================

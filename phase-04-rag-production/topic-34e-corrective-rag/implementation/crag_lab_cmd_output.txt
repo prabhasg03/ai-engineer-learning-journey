@@ -1,0 +1,105 @@
+==============================================================================
+TOPIC 34e - CORRECTIVE RAG LAB
+==============================================================================
+
+1. Corpus and query mix
+   internal chunks: 9
+   web chunks:      3
+   queries:         12
+   query kinds:     {'easy': 7, 'ambiguous': 1, 'weak': 1, 'out-of-corpus': 2, 'unanswerable': 1}
+
+2. Plain pipeline baseline
+   sev1-target            retrieve           OK       tok=  97 precision=0.06
+   backup-rpo             retrieve           OK       tok=  97 precision=0.07
+   vendor-soc2            retrieve           OK       tok=  91 precision=0.11
+   audit-retention        retrieve           OK       tok=  76 precision=0.09
+   mfa                    retrieve           OK       tok=  94 precision=0.09
+   key-rotation           retrieve           OK       tok=  96 precision=0.12
+   exception-approval     retrieve           OK       tok=  76 precision=0.22
+   access-requirements    retrieve           OK       tok=  76 precision=0.16
+   customer-notice        retrieve           WRONG    tok= 101 precision=0.00
+   gdpr-transfer          retrieve           WRONG    tok=  85 precision=0.00
+   soc2-gaps              retrieve           WRONG    tok=  93 precision=0.00
+   unanswerable           retrieve           WRONG    tok=  97 precision=0.00
+   correct: 8/12, avg context tokens: 89.9, avg precision: 0.08
+
+3. Corrective pipeline
+   sev1-target            use_internal       OK       tok=  26 precision=0.23
+   backup-rpo             use_internal       OK       tok=  36 precision=0.19
+   vendor-soc2            use_internal       OK       tok=  25 precision=0.40
+   audit-retention        use_internal       OK       tok=  28 precision=0.25
+   mfa                    use_internal       OK       tok=  27 precision=0.30
+   key-rotation           use_internal       OK       tok=  13 precision=0.46
+   exception-approval     use_internal       OK       tok=  27 precision=0.37
+   access-requirements    use_internal       WRONG    tok=  27 precision=0.30
+   customer-notice        rewrite_internal   OK       tok=  62 precision=0.11
+   gdpr-transfer          web_fallback       OK       tok=  22 precision=0.64
+   soc2-gaps              web_fallback       OK       tok=  21 precision=0.52
+   unanswerable           abstain            ABSTAIN  tok=   0 precision=0.00
+   correct: 10/12, abstained: 1, avg context tokens: 26.2, avg precision: 0.31
+   grade labels: {'correct': 11, 'incorrect': 54, 'ambiguous': 9}
+   grade calls: 84, rewrites: 3, web calls: 3
+
+4. Corrective path traces
+   [customer-notice] rewrite_internal
+      retrieve  top 5 internal chunks
+      grade     incorrect:acme-policy::vendor-approval, incorrect:acme-policy::incident-severity, incorrect:acme-...
+      rewrite   expanded query: how within hours must we notify notice customer about an incident
+      grade     correct:acme-security::incident-communications, ambiguous:acme-policy::incident-severity, ambiguo...
+      refine    1 correct + 2 ambiguous chunks after rewrite
+   [access-requirements] use_internal
+      retrieve  top 5 internal chunks
+      grade     correct:acme-runbook::privileged-access, ambiguous:acme-security::access-review, ambiguous:acme-p...
+      refine    1 correct chunks
+   [gdpr-transfer] web_fallback
+      retrieve  top 5 internal chunks
+      grade     incorrect:acme-policy::data-retention, ambiguous:acme-security::encryption, incorrect:acme-securi...
+      rewrite   expanded query: what is the data protection transfer eu cross-border mechanism clauses adequacy f...
+      grade     incorrect:acme-security::encryption, incorrect:acme-security::incident-communications, incorrect:...
+      combine   1 ambiguous chunks
+      suffice   ambiguous evidence failed coverage gate
+      web       top 3 web chunks
+      grade     correct:web-gdpr::transfer-mechanisms, incorrect:web-soc2::evidence, incorrect:web-identity::reviews
+      refine    1 correct web chunks
+   [soc2-gaps] web_fallback
+      retrieve  top 5 internal chunks
+      grade     ambiguous:acme-policy::vendor-approval, incorrect:acme-security::incident-communications, incorre...
+      rewrite   expanded query: what does a vendors provide when their soc2 2 report has bridge letters
+      grade     ambiguous:acme-policy::vendor-approval, incorrect:acme-policy::incident-severity, incorrect:acme-...
+      combine   1 ambiguous chunks
+      suffice   ambiguous evidence failed coverage gate
+      web       top 3 web chunks
+      grade     correct:web-soc2::evidence, incorrect:web-gdpr::transfer-mechanisms, incorrect:web-identity::reviews
+      refine    1 correct web chunks
+
+5. Delta and token efficiency
+   answers:    8/12 -> 10/12 (+2)
+   tokens:     89.9 -> 26.2 per query
+   tokens per correct answer: 134.9 -> 31.4
+   precision:  0.08 -> 0.31
+   weak tail (5 queries): 1/5 -> 3/5 correct
+
+6. Cost and latency
+   plain:      $0.0028 total, $0.0003/correct, 10 ms/query
+   corrective: $0.0147 total, $0.0015/correct, 202 ms/query
+   extra cost per additional correct answer: $0.0060
+   weak tail cost: $0.0012 -> $0.0136 for +2 correct
+   weak tail extra cost per additional correct answer: $0.0062
+
+7. When the fallback earns its cost
+   - the query mix has a weak tail (paraphrase, acronyms, new topics)
+   - a wrong answer is expensive (compliance, incident, money)
+   - the grader is cheap relative to generation
+   - the web corpus is trustworthy and citable
+   - the gate can abstain instead of inventing
+   It does not earn its cost when retrieval is already strong and
+   the extra grade/rewrite/web latency dominates the user experience.
+
+8. What corrective RAG does not fix
+   - a grader that is wrong in the same direction as retrieval
+   - a rewriter that drifts from the user's intent
+   - a web fallback with no trustworthy source
+   - generation errors after good evidence is found
+   - multi-hop questions that need evidence no single chunk contains
+
+==============================================================================

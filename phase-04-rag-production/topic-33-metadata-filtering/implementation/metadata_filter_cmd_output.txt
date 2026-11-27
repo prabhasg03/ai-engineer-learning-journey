@@ -1,0 +1,118 @@
+Topic 33 - metadata filtering: where the predicate runs decides the result
+chunks=28 queries=6
+
+predicate semantics (missing field is SQL NULL, not an empty string):
+  Predicate(field='tenant', op='eq', value='acme')     -> True
+  Predicate(field='missing', op='eq', value='x')       -> False
+  Predicate(field='missing', op='ne', value='x')       -> False
+  Predicate(field='groups', op='has', value='legal')   -> True
+  Predicate(field='groups', op='overlaps', value=['finance', 'legal']) -> True
+  Predicate(field='published', op='gte', value=datetime.date(2025, 1, 1)) -> True
+  Predicate(field='missing', op='exists', value=False) -> True
+
+execution strategy (k=5, overscan=8, filtered budget=200, noise=0.12):
+  query        filter                         mode      ret elig scan recall  ids
+  q-returns    tenant=acme (~44%)             post        4   12    5   0.80  acme-status,acme-returns,acme-incident,acme-returns-eu
+  q-returns    tenant=acme (~44%)             overscan    5   12   28   1.00  acme-status,acme-returns,acme-incident,acme-returns-eu,...
+  q-returns    tenant=acme (~44%)             pre         5   12   12   1.00  acme-status,acme-returns,acme-incident,acme-returns-eu,...
+  q-returns    tenant=acme (~44%)             filtered    5   12    8   1.00  acme-status,acme-returns,acme-incident,acme-returns-eu,...
+
+  q-eu-returns acme + region=eu (~11%)        post        0    4    5   0.00  -
+  q-eu-returns acme + region=eu (~11%)        overscan    4    4   28   1.00  acme-returns-eu,acme-dpa,acme-incident,acme-de
+  q-eu-returns acme + region=eu (~11%)        pre         4    4    4   1.00  acme-returns-eu,acme-dpa,acme-incident,acme-de
+  q-eu-returns acme + region=eu (~11%)        filtered    4    4   28   1.00  acme-returns-eu,acme-dpa,acme-incident,acme-de
+
+  q-incident   acme + confidential (~7%)      post        2    2    5   1.00  acme-incident,acme-dpa
+  q-incident   acme + confidential (~7%)      overscan    2    2   28   1.00  acme-incident,acme-dpa
+  q-incident   acme + confidential (~7%)      pre         2    2    2   1.00  acme-incident,acme-dpa
+  q-incident   acme + confidential (~7%)      filtered    2    2   28   1.00  acme-incident,acme-dpa
+
+  q-legal      globex + legal (~11%)          post        0    3    5   0.00  -
+  q-legal      globex + legal (~11%)          overscan    3    3   28   1.00  globex-dpa,globex-security,globex-legal
+  q-legal      globex + legal (~11%)          pre         3    3    3   1.00  globex-dpa,globex-security,globex-legal
+  q-legal      globex + legal (~11%)          filtered    3    3   28   1.00  globex-dpa,globex-security,globex-legal
+
+  q-release    acme + published>=2026 (~14%)  post        1    4    5   0.25  acme-release
+  q-release    acme + published>=2026 (~14%)  overscan    4    4   28   1.00  acme-release,acme-api-errors,acme-incident,acme-api-limits
+  q-release    acme + published>=2026 (~14%)  pre         4    4    4   1.00  acme-release,acme-api-errors,acme-incident,acme-api-limits
+  q-release    acme + published>=2026 (~14%)  filtered    4    4   28   1.00  acme-release,acme-api-errors,acme-incident,acme-api-limits
+
+  q-de         lang=de + tenant=acme (~4%)    post        1    1    5   1.00  acme-de
+  q-de         lang=de + tenant=acme (~4%)    overscan    1    1   28   1.00  acme-de
+  q-de         lang=de + tenant=acme (~4%)    pre         1    1    1   1.00  acme-de
+  q-de         lang=de + tenant=acme (~4%)    filtered    1    1   28   1.00  acme-de
+
+aggregate by mode:
+  post      avg-returned=1.33  avg-recall=0.508  short-vs-achievable=4/6  avg-scanned=5.0
+  overscan  avg-returned=3.17  avg-recall=1.000  short-vs-achievable=0/6  avg-scanned=28.0
+  pre       avg-returned=3.17  avg-recall=1.000  short-vs-achievable=0/6  avg-scanned=4.3
+  filtered  avg-returned=3.17  avg-recall=1.000  short-vs-achievable=0/6  avg-scanned=24.7
+
+why post-filter fails: the out-of-scope magnets
+  query: How long do customers have to return a standard item?
+  top 8 approximate candidates (scope shown, target is acme-returns):
+    1. acme-status        tenant=acme     score=0.1312
+    2. globex-returns     tenant=globex   score=0.0941
+    3. acme-returns       tenant=acme     score=0.0580
+    4. acme-incident      tenant=acme     score=0.0405
+    5. acme-returns-eu    tenant=acme     score=0.0354
+    6. globex-returns-eu  tenant=globex   score=0.0307
+    7. globex-de          tenant=globex   score=0.0226
+    8. acme-refunds       tenant=acme     score=0.0223
+
+selectivity arithmetic (k=10):
+  s=0.5   expected-survivors= 5.00  candidates-for-95%=    28  recommendation=overscan
+  s=0.2   expected-survivors= 2.00  candidates-for-95%=    76  recommendation=filtered-ann
+  s=0.1   expected-survivors= 1.00  candidates-for-95%=   154  recommendation=filtered-ann
+  s=0.05  expected-survivors= 0.50  candidates-for-95%=   311  recommendation=filtered-ann
+  s=0.01  expected-survivors= 0.10  candidates-for-95%=  1568  recommendation=filtered-ann
+
+tenant isolation:
+  guarded ids: ('acme-status', 'acme-returns', 'acme-incident', 'acme-returns-eu', 'acme-refunds')
+  scope_ok=True
+  missing tenant guard rejected: every production query must carry a tenant predicate
+  unscoped call would return: ['acme-status', 'globex-returns', 'acme-returns', 'acme-incident', 'acme-returns-eu']
+
+generated SQL:
+-- pgvector: make the filter part of the query, not a post-processing step.
+-- hnsw.iterative_scan lets the index keep walking when the filter removes
+-- candidates; without it, a selective filter can return fewer than LIMIT rows.
+SET LOCAL hnsw.iterative_scan = relaxed_order;
+SET LOCAL hnsw.max_scan_tuples = 40000;
+
+SELECT c.chunk_id, c.text, c.published,
+       1 - (c.embedding <=> $4) AS similarity
+FROM chunks c
+WHERE c.tenant_id = $1
+  AND c.published >= $2
+  AND c.sensitivity = ANY($3)
+  AND c.deleted_at IS NULL
+ORDER BY c.embedding <=> $4
+LIMIT 10;
+
+-- ParadeDB: one index holds BM25, vectors, and filterable columns, so the
+-- predicate can be applied before scoring. The label column is indexed.
+SELECT d.chunk_id, d.text, pdb.score(d.id) AS bm25_score
+FROM documents d
+WHERE d.tenant_id = $1
+  AND d.labels && ARRAY[1, 3]          -- smallint[] label filter
+  AND d.published >= $2
+  AND (d.title ||| $3 OR d.content ||| $3)
+ORDER BY bm25_score DESC
+LIMIT 20;
+
+-- Defence in depth: even a buggy query cannot cross the tenant boundary.
+ALTER TABLE chunks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE chunks FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_isolation ON chunks
+  USING (tenant_id = current_setting('app.tenant_id', true));
+
+-- The application sets the tenant per transaction, never per query string.
+-- SET LOCAL app.tenant_id = 'acme';
+
+compiled example:
+  WHERE (tenant_id = %s AND published >= %s AND groups && %s AND (NOT sensitivity = %s))
+  params=['acme', datetime.date(2026, 1, 1), ['eng', 'legal'], 'confidential']
+
+[exit code = 0]

@@ -1,0 +1,115 @@
+==============================================================================
+TOPIC 34h - MULTIMODAL RAG LAB
+==============================================================================
+
+1. Document
+   pages:   3
+   regions: 5
+   p1-scope   p1 text  tokens= 6 visual= 0 bbox=(0, 0, 560, 60)
+   p1-growth  p1 text  tokens= 6 visual= 0 bbox=(0, 60, 560, 120)
+   p1-costs   p1 text  tokens= 6 visual= 0 bbox=(0, 120, 560, 180)
+   p2-chart   p2 chart tokens= 4 visual=38 bbox=(0, 0, 560, 240)
+   p3-table   p3 table tokens= 4 visual=34 bbox=(0, 0, 560, 200)
+
+2. Chart as rendered and read
+   Revenue by quarter (USD millions)
+   Q1 | ############################### 31
+   Q2 | ###################################### 38
+   Q3 | ################################################ 48
+   Q4 | ########################################## 42
+   read: (('Q1', 31), ('Q2', 38), ('Q3', 48), ('Q4', 42))
+   structural tokens: 38
+
+3. Table as rendered and read
+   Operating costs by category (USD millions)
+   Engineering | 22
+   Sales       | 15
+   Support     |  9
+   G&A         |  6
+   read: (('Engineering', 22), ('Sales', 15), ('Support', 9), ('G&A', 6))
+   structural tokens: 34
+
+4. Text-only retrieval (prose + captions, BM25)
+   chart-peak       MISS  top=p2-chart   ans='Figure 1. Quarterly revenue.'
+   chart-q3-value   MISS  top=p2-chart   ans='Figure 1. Quarterly revenue.'
+   chart-delta      MISS  top=p1-growth  ans='Revenue grew in all four quarters.'
+   table-largest    MISS  top=p1-costs   ans='Operating costs are reported by category'
+   table-total      MISS  top=p1-costs   ans='Operating costs are reported by category'
+   table-share      MISS  top=p1-costs   ans='Operating costs are reported by category'
+   table-lowest     MISS  top=p1-costs   ans='Operating costs are reported by category'
+   text-scope       OK    top=p1-scope   ans='This report covers fiscal year 2025.'
+   text-figure      OK    top=p2-chart   ans='Figure 1. Quarterly revenue.'
+   mixed            MISS  top=p1-scope   ans='This report covers fiscal year 2025.'
+   answer: 2/10, hit@1: 5/10, hit@3: 10/10, cited: 5/10
+
+5. Visual-only retrieval (MaxSim over patches)
+   chart-peak       OK    top=p2-chart   ans='Q3'
+   chart-q3-value   OK    top=p2-chart   ans='48'
+   chart-delta      OK    top=p2-chart   ans='10'
+   table-largest    OK    top=p3-table   ans='Engineering'
+   table-total      OK    top=p3-table   ans='52'
+   table-share      OK    top=p3-table   ans='42%'
+   table-lowest     OK    top=p3-table   ans='G&A'
+   text-scope       MISS  top=p2-chart   ans='chart: 4 bars; max Q3=48; min Q1=31; tot'
+   text-figure      MISS  top=p2-chart   ans='chart: 4 bars; max Q3=48; min Q1=31; tot'
+   mixed            MISS  top=p2-chart   ans='Q3'
+   answer: 7/10, hit@1: 9/10, hit@3: 9/10, cited: 7/10
+
+6. Early fusion (one joint feature space)
+   chart-peak       OK    top=p2-chart   ans='Q3'
+   chart-q3-value   OK    top=p2-chart   ans='48'
+   chart-delta      OK    top=p2-chart   ans='10'
+   table-largest    OK    top=p3-table   ans='Engineering'
+   table-total      OK    top=p3-table   ans='52'
+   table-share      OK    top=p3-table   ans='42%'
+   table-lowest     OK    top=p3-table   ans='G&A'
+   text-scope       OK    top=p1-scope   ans='This report covers fiscal year 2025.'
+   text-figure      OK    top=p2-chart   ans='Figure 1. Quarterly revenue.'
+   mixed            MISS  top=p2-chart   ans='Q3'
+   answer: 9/10, hit@1: 10/10, hit@3: 10/10, cited: 8/10
+
+7. Late fusion (RRF over text and visual)
+   chart-peak       OK    top=p2-chart,p1-growth,p3-table  ans='Q3'
+   chart-q3-value   OK    top=p2-chart,p1-growth           ans='48'
+   chart-delta      OK    top=p2-chart,p1-growth           ans='10'
+   table-largest    OK    top=p3-table,p1-costs,p2-chart   ans='Engineering'
+   table-total      OK    top=p3-table,p1-costs,p2-chart   ans='52'
+   table-share      OK    top=p3-table,p1-costs            ans='42%'
+   table-lowest     OK    top=p3-table,p1-costs,p2-chart   ans='G&A'
+   text-scope       OK    top=p1-scope,p1-costs            ans='This report covers fiscal year 2025.'
+   text-figure      OK    top=p2-chart,p3-table            ans='Figure 1. Quarterly revenue.'
+   mixed            OK    top=p2-chart,p1-scope,p3-table   ans='Q3 This report covers fiscal year 2025.'
+   answer: 10/10, hit@1: 10/10, hit@3: 10/10, cited: 8/10
+
+8. Per-kind answer accuracy
+   kind     text  visual  early  late
+   chart     0/3     3/3    3/3   3/3
+   table     0/4     4/4    4/4   4/4
+   text      2/2     0/2    2/2   2/2
+   mixed     0/1     0/1    0/1   1/1
+
+9. The mixed question
+   query: Which quarter had the highest revenue, and what period does the report cover?
+   answer: Q3 This report covers fiscal year 2025.
+   retrieved: ('p2-chart', 'p1-scope', 'p3-table')
+   citation: Citation(region_id='p2-chart', page=2, kind='chart', bbox=(0, 0, 560, 240), quote='Q3 = 48', evidence_terms=('Q3', '48'))
+   citation valid: True
+
+10. Cost, tokens, and index size
+   text    ingest=$0.0001 (25 ms)  query=$0.0004 (77 ms)  ctx=106 tok (visual=0)
+   visual  ingest=$0.0015 (900 ms)  query=$0.0014 (87 ms)  ctx=614 tok (visual=614)
+   early   ingest=$0.0018 (965 ms)  query=$0.0017 (163 ms)  ctx=630 tok (visual=508)
+   late    ingest=$0.0015 (925 ms)  query=$0.0017 (163 ms)  ctx=662 tok (visual=542)
+
+11. What each mode can and cannot see
+   text:   reads prose and captions; cannot read chart/table data
+   visual: reads chart/table structure; cannot read prose regions
+   early:  one joint vector; coverage wins, but one region answers
+   late:   keeps both rankings and merges them; best coverage
+
+12. Grounding rule
+   every answer carries a Citation with page, bbox, and evidence terms
+   the citation is valid only if it names a gold region and the
+   evidence terms actually appear in that region's text or canvas
+
+==============================================================================

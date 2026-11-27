@@ -1,0 +1,81 @@
+==============================================================================
+TOPIC 34b - OCR LAB
+==============================================================================
+
+1. Fixture and layout analysis
+   bitmap: 576x148 px, ink pixels: 13080
+   clean characters: 259
+   gutter found: (292, 322)
+   lines: clean 14, template 14, scanline 7
+   reading order accuracy: column 1.000, scanline 0.769
+   cross-column accuracy:  column 1.000, scanline 0.571
+
+2. Template OCR under scan noise (no confusion model)
+   noise        CER     WER  lines  gutter
+   0.000      0.000   0.000     14     yes
+   0.001      0.000   0.000     14     yes
+   0.002      0.004   0.024     14     yes
+   0.004      0.004   0.024     14     yes
+   0.008      0.004   0.024     14     yes
+   0.015      0.042   0.095     14     yes
+
+3. OCR error model (visual confusion + segmentation + spaces)
+   rate        CER     WER   sub   ins   del  conf  answers
+   0.00      0.000   0.000     0     0     0     0     1.00
+   0.02      0.035   0.214     4     2     3     4     0.86
+   0.04      0.058   0.333     9     2     4     9     0.71
+   0.08      0.108   0.548    14     8     6    11     0.29
+
+4. Reading order damage
+   clean order     : left column section, then right column section
+   scanline order  : row 1 = 'INCIDENT SEVERITY POLICY RETENTION POLICY'
+                     row 2 = 'SEV1 RESPONSE TIME IS APPLICATION LOGS ARE'
+
+5. Retrieval impact (BM25 top-1 chunk, association window 35)
+   query                                        clean    tmpl     final    scan
+   What is the SEV1 response time?              hit      hit      hit      miss
+   What is the SEV2 response time?              hit      hit      hit      miss
+   How long are audit logs kept?                hit      hit      miss     miss
+   Which region stores EU data?                 hit      hit      hit      miss
+   How long are application logs retained?      hit      hit      miss     miss
+   How often is privileged access reviewed?     hit      hit      miss     miss
+   Where are backups encrypted?                 hit      hit      miss     miss
+   association hit@1: clean 1.000, template 1.000, final 0.429, scanline 0.000
+   exact answer hit@1: clean 1.000, template 1.000, final 0.714, scanline 0.000
+   association hit@3: clean 1.000, template 1.000, final 0.429, scanline 0.000
+   answers intact in text: clean 7/7, template 7/7, final 5/7, scanline 7/7
+   chunks: [('clean', 2), ('template', 2), ('final', 2), ('scanline', 7)]
+
+6. Cache and cost model
+   inputs: 400 docs x 6 pages, 12 monthly cycles, 35% resubmitted, 25% identical, 70% pages unchanged
+   scenario          pages OCR   lookups    hours   saving
+   no cache              12480         0     6.24    0.0%
+   document cache         9960      1680     4.98   20.2%
+   page cache             4668     10080     2.34   62.5%
+   re-ingest latency per 6-page doc: 10.8s OCR
+   cache key stable for same bytes: True
+   cache key changes with DPI: True
+   cache key changes with bytes: True
+   key prefix: 2dd84bdd2736f59f
+
+7. OCR decision gate
+   native     native_text text layer present
+   scanned    needs_ocr  no extractable text, image-only page(s) present
+   mixed      mixed      native text present, image page(s) still need OCR
+   thin layer review     text layer too thin to trust
+
+8. What OCR loses
+   - character confusion: O/0, I/1/l, S/5, B/8, Z/2, G/6
+   - segmentation loss: broken or merged glyphs become '?' or two letters
+   - word-boundary loss: spaces inserted or deleted, so tokens no longer match
+   - layout loss: multi-column pages read across columns without a layout model
+   - fake reading order: a plausible sequence that mixes unrelated sections
+   - tables flattened into cell soup; row and column relations disappear
+   - headers and footers promoted into body text
+   - low-confidence text silently accepted instead of flagged
+   - language/script coverage gaps; mixed-script lines degrade sharply
+   - rotation, skew, and perspective not corrected before segmentation
+   - handwriting, equations, and check boxes treated as noise
+   - confidence scores not stored, so downstream cannot filter bad pages
+
+==============================================================================

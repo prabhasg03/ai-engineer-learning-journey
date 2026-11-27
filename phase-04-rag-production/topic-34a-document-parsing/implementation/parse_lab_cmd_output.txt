@@ -1,0 +1,76 @@
+==============================================================================
+TOPIC 34a - DOCUMENT PARSING LAB
+==============================================================================
+
+1. PDF extraction
+   pages: 2
+   text runs: 58
+   characters: 1268
+   info: Title='Platform Reliability Handbook' Author='ACME Corp'
+   body font size: 10.0
+
+2. Native text vs OCR decision
+   native   decision=native_text  pages=2 chars=1268 image_pages=0
+            reasons: text layer present
+   scanned  decision=needs_ocr    pages=1 chars=0 image_pages=1
+            reasons: no extractable text, image-only page(s) present
+   mixed    decision=mixed        pages=2 chars=74 image_pages=1
+            reasons: native text present, image page(s) still need OCR
+
+3. Structure recovery (structure-aware parse)
+   headings detected: 6/6
+   heading order accuracy: 1.000
+   table cells recovered: 27/27
+   boilerplate lines removed: 4
+   list items: 3
+   reading-order accuracy (page 2 anchors): 1.000
+
+4. Naive extraction vs structure-aware parse
+   naive characters: 1326
+   structured characters: 1295
+   naive headings: 0/6
+   naive table cells recovered: 0/27
+   naive table cell text present: 27/27
+   naive boilerplate leaks: 4/4
+   structured boilerplate leaks: 0/4
+   naive reading-order accuracy: 0.764
+
+5. Retrieval impact (BM25, top-1 chunk, association window)
+   query                                          naive   struct
+   What is the response time for SEV1?            miss    hit
+   Who is the escalation contact for SEV2?        miss    hit
+   What is the revenue for Q4?                    miss    hit
+   What is the revenue for Q2?                    miss    hit
+   How long are audit logs retained?              hit     hit
+   Which region stores EU customer data?          miss    hit
+   How often is privileged access reviewed?       hit     hit
+   How long are application logs retained?        hit     hit
+   association hit@1: naive 0.375, structured 1.000
+   contains hit@1:    naive 0.875, structured 1.000
+   chunks: naive 4, structured 6
+
+6. Cross-format agreement
+   markdown headings: 6
+   html headings: 6
+   heading Jaccard pdf/markdown: 1.000
+   heading Jaccard pdf/html: 1.000
+   table cells pdf/markdown: 27/27
+   table cells pdf/html: 27/27
+
+7. What was lost
+   - font styling beyond heading detection (bold/italic body text)
+   - merged table cells, spans, and row groups
+   - table captions linked to their tables
+   - footnotes linked to the sentence that cites them
+   - hyperlinks and cross-references such as 'see section 4'
+   - images, charts, and vector figures (deferred to 34h)
+   - exact reading order in arbitrary layouts; XY-cut is a heuristic
+   - running headers that carry section names (removed as boilerplate)
+   - hyphenation across lines and justified-word spacing
+   - ligatures and encodings outside WinAnsi
+   - RTL scripts, math formulas, superscripts, and subscripts
+   - PDF accessibility tags (the PDF/UA structure tree)
+   - scanned pages, which need OCR (34b)
+
+==============================================================================
+[exit code = 0]

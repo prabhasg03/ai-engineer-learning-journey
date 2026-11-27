@@ -1,0 +1,112 @@
+==============================================================================
+TOPIC 34c - METADATA ENRICHMENT LAB
+==============================================================================
+
+1. Corpus and chunk enrichment
+   documents: 5
+   chunks: 20
+   tenants: ['acme', 'globex', 'initech']
+   doc types: ['policy', 'runbook', 'ticket']
+   roles in use: ['admin', 'sre', 'support']
+   metadata schema fields: 14
+   valid chunks: 20/20
+   invalid example (missing tenant): 1 error(s) -> tenant is required
+   invalid example (bad doc type): 1 error(s) -> doc_type must be one of ['contract', 'faq', 'policy', 'runbook', 'ticket']
+   invalid example (bad date): 1 error(s) -> effective must be an ISO date string
+   invalid example (empty roles): 2 error(s) -> roles is required
+   invalid example (bad hash): 1 error(s) -> text_hash must be a 64-character lowercase hex digest
+
+2. Metadata attached to every chunk
+   chunk_id       acme-policy#00
+   doc_id         acme-policy
+   tenant         acme
+   source         memory://acme/policies/incident-and-data.md
+   doc_type       policy
+   effective      2025-01-01
+   superseded     None
+   roles          ['support', 'sre', 'admin']
+   classification internal
+   section_path   ['Incident Severity', 'SEV1 Response']
+   section        SEV1 Response
+   chunk_index    0
+   token_count    5
+   text_hash      b0dd9c15a50e0d7e5cde036af7e36b547089397a0e976253dc76962ef656a0fa
+
+3. Contextual prefix (sample chunk acme-policy#01)
+   raw        ( 5 tokens): The limit is 60 minutes.
+   structured (16 tokens): '[ACME Incident and Data Policy > Incident Severity > SEV2 Response]\nThe limit is 60 minutes.'
+   context    (20 tokens): ACME Incident and Data Policy (policy, tenant acme, effective 2025-01-01). Section: Incident Severity > SEV2 Response. Key terms: 60 minutes.
+   contextual (25 tokens): 'ACME Incident and Data Policy (policy, tenant acme, effective 2025-01-01). Section: Incident Severity > SEV2 Response. Key terms: 60 minutes.\nThe limit is 60 minutes.'
+
+4. Token overhead
+   mean body tokens:       5.8
+   mean structured tokens: 15.6
+   mean context tokens:    17.4
+   mean contextual tokens: 23.2
+   mean context tokens with siblings: 19.6
+   context overhead vs body: 3.00x
+
+5. Filter behavior (pre-filter candidate set)
+   query                tenant   as_of       type      cand  ans  docs
+   sev1-limit           acme     2025-06-01  policy      10    1  acme-policy
+   sev2-limit           acme     2025-06-01  policy      10    1  acme-policy
+   sev2-escalation      acme     2025-06-01  policy      10    1  acme-policy
+   audit-acme           acme     2025-06-01  policy      10    1  acme-policy
+   app-logs             acme     2025-06-01  policy      10    1  acme-policy
+   eu-acme              acme     2025-06-01  policy      10    1  acme-policy
+   us-acme              acme     2025-06-01  policy      10    1  acme-policy
+   privileged-acme      acme     2025-06-01  policy      10    1  acme-policy
+   backup-encryption    acme     2025-06-01  any         13    1  acme-policy,acme-runbook
+   oncall-handoff       acme     2025-06-01  any         13    1  acme-policy,acme-runbook
+   audit-globex         globex   2025-06-01  policy       3    1  globex-policy
+   eu-globex            globex   2025-06-01  policy       3    1  globex-policy
+   sev1-old             acme     2023-06-01  policy       2    1  acme-policy-old
+   privileged-initech   initech  2025-06-01  ticket       2    1  initech-ticket
+   unanswerable example sev1-runbook-miss: candidates=0, answer-bearing=0, docs=[]
+
+6. Retrieval strategies
+   strategy                  correct    MRR  scope  leak  stale  future   ret  scan
+   unfiltered                  9/14   0.452      5     3      0       1   3.0   3.0
+   post-filter                 8/14   0.500      0     0      0       0   1.4   2.0
+   overscan-filter            10/14   0.643      0     0      0       0   2.4   8.0
+   pre-filter raw             11/14   0.667      0     0      0       0   2.9   8.3
+   pre-filter structured      14/14   0.964      0     0      0       0   2.9   8.3
+   pre-filter contextual      14/14   0.964      0     0      0       0   2.9   8.3
+   pre-filter context+sibs    14/14   0.893      0     0      0       0   2.9   8.3
+
+7. Where the unfiltered baseline breaks
+   sev2-escalation      role leak          acme-runbook#00
+   audit-globex         tenant leak        acme-policy#04
+   eu-globex            tenant leak        acme-policy#00
+   sev1-old             not yet effective  acme-policy#00
+   privileged-initech   tenant leak        acme-policy#08
+
+8. Contextual retrieval gain
+   raw:        11/14 correct, MRR 0.667
+   structured: 14/14 correct, MRR 0.964
+   contextual: 14/14 correct, MRR 0.964
+   context+siblings: 14/14 correct, MRR 0.893
+   on this structured corpus the heading path already carries the section
+   signal; sibling headings add cost and inject other sections' terms
+
+9. Enrichment cost model (illustrative)
+   inputs: 100,000 chunks, 2,000 doc tokens, 6 chunk tokens, 17 context tokens
+   input price: $3.00/M tokens
+   output price: $15.00/M tokens
+   uncached: $657
+   with prompt caching: $117
+   generated context tokens: 1,700,000 (3.8x body tokens)
+
+10. What enrichment cannot fix
+   - metadata is only as good as the ingest contract; missing fields become silent filters
+   - an LLM context can hallucinate dates, owners, or section names; store the prompt and model version
+   - contextual prefixes shift embeddings and BM25; measure both, not just the model benchmark
+   - tenant and role filters must be enforced in the query layer, not only in the prompt
+   - effective dates need a timezone and a business-calendar policy
+   - inherited document metadata can be wrong for an exception or amendment
+   - heading paths are not stable across parser versions; version the structure too
+   - context tokens add cost and latency to every chunk at ingest
+   - prefixes can leak sensitive context into embeddings; treat them as document content
+   - filters do not fix missing evidence; an empty candidate set is an abstention signal (34f)
+
+==============================================================================

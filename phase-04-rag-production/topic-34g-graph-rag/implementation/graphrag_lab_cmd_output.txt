@@ -1,0 +1,145 @@
+==============================================================================
+TOPIC 34g - GRAPH RAG LAB
+==============================================================================
+
+1. Corpus and graph
+   documents:  14
+   sentences:  52
+   entities:   23
+   edges:      36
+   coverage:   36/52 sentences produced a triple
+   avg degree: 3.1
+   max degree: 7
+   types:      {'DataAsset': 3, 'Incident': 2, 'Person': 4, 'Policy': 3, 'Service': 3, 'System': 3, 'Team': 5}
+
+2. Extracted triples (sample)
+   (Audit policy, applies_to, Ledger database)
+   (Audit policy, owned_by, Compliance team)
+   (Billing Worker, depends_on, Invoice queue)
+   (Billing Worker, depends_on, Ledger database)
+   (Billing Worker, governed_by, PCI policy)
+   (Billing Worker, owned_by, Payments team)
+   (Dana Ruiz, on_call_for, Payments API)
+   (Data Platform team, led_by, Sam Okafor)
+   (Data Retention policy, applies_to, Search API)
+   (Data Retention policy, applies_to, Vector store)
+   (Discovery team, led_by, Priya Nair)
+   (Incident 1042, mitigated_by, Dana Ruiz)
+   ... 36 total
+
+3. Communities
+   community 0: 8 entities, 8 edges, 99 tokens
+      Community 0 covers Audit policy, Compliance team, Data Platform team, Incident 1042, Ledger database, Marcus Webb. It also includes 2 more entities. K
+   community 1: 8 entities, 12 edges, 81 tokens
+      Community 1 covers Billing Worker, Dana Ruiz, Invoice queue, PCI policy, Payments API, Payments team. It also includes 2 more entities. Key facts: Bil
+   community 2: 7 entities, 13 edges, 98 tokens
+      Community 2 covers Data Retention policy, Discovery team, Incident 1043, Priya Nair, Search API, Vector store. It also includes 1 more entities. Key f
+
+4. BM25 baseline (top-1 answer)
+   mh-audit-team        MISS  tok=  21  The Ledger database stores audit logs.
+   mh-ledger-lead       MISS  tok=  20  The Data Platform team owns the Ledger database.
+   mh-payments-policy   MISS  tok=  30  Payments API is a service owned by the Payments team.
+   mh-rpo-team          MISS  tok=  33  The Ledger database has a recovery point objective of 4 hour
+   mh-incident-team     MISS  tok=  27  A missing index in the Ledger database caused Incident 1042.
+   mh-billing-lead      MISS  tok=  23  The Payments team owns Billing Worker.
+   mh-audit-policy-owner MISS  tok=  23  The Audit policy applies to the Ledger database.
+   mh-report-chain      MISS  tok=  29  The Data Platform team owns the Ledger database.
+   mh-audit-trail       MISS  tok=  24  The Ledger database stores audit logs.
+   sh-rpo               OK    tok=  30  The Ledger database has a recovery point objective of 4 hour
+   sh-pci               MISS  tok=  22  The PCI policy applies to Payments API.
+   sh-oncall            OK    tok=  27  Dana Ruiz is on call for Payments API this week.
+   sh-replication       OK    tok=  24  The Ledger database is replicated to the EU region.
+   gl-risks             MISS  tok=  22  The Payments team owns the Invoice queue.
+   gl-ownership         MISS  tok=  27  The Ledger database is governed by the Audit policy.
+   gl-policies          MISS  tok=  21  Payments API handles card data.
+   correct top-1: 3/16, top-3 context: 3/16, top-6 context: 6/16
+
+5. Graph local search
+   mh-audit-team        OK    hops=2 tok=  12  Data Platform team
+   mh-ledger-lead       OK    hops=2 tok=  14  Sam Okafor
+   mh-payments-policy   OK    hops=2 tok=  12  PCI policy
+   mh-rpo-team          OK    hops=1 tok=   7  Data Platform team
+   mh-incident-team     OK    hops=2 tok=  13  Data Platform team
+   mh-billing-lead      OK    hops=2 tok=  12  Dana Ruiz
+   mh-audit-policy-owner OK    hops=2 tok=  12  Compliance team
+   mh-report-chain      OK    hops=2 tok=  13  Marcus Webb
+   mh-audit-trail       OK    hops=2 tok=  12  Data Platform team
+   sh-rpo               OK    hops=0 tok=   6  4 hours
+   sh-pci               OK    hops=0 tok=   8  tokenization of card data
+   sh-oncall            OK    hops=1 tok=   7  Dana Ruiz
+   sh-replication       MISS  hops=1 tok=   6  Audit policy
+   correct: 12/13
+
+6. Graph global search
+   gl-risks             OK    map= 278 tok=  39
+      Incident 1042 kind is a latency regression in Payments API. Incident 1042 root cause Ledger database. Incident 1043 kind is a stale embedding issue in
+   gl-ownership         OK    map= 278 tok=  68
+      Audit policy owned by Compliance team. Billing Worker owned by Payments team. Data Platform team led by Sam Okafor. Discovery team led by Priya Nair. 
+   gl-policies          OK    map= 278 tok=  99
+      Search API governed by Data Retention policy. Vector store governed by Data Retention policy. Billing Worker governed by PCI policy. Data Retention po
+   correct: 3/3
+
+7. Hybrid router (local for local, global for global)
+   mh-audit-team        local  OK    tok=  12
+   mh-ledger-lead       local  OK    tok=  14
+   mh-payments-policy   local  OK    tok=  12
+   mh-rpo-team          local  OK    tok=   7
+   mh-incident-team     local  OK    tok=  13
+   mh-billing-lead      local  OK    tok=  12
+   mh-audit-policy-owner local  OK    tok=  12
+   mh-report-chain      local  OK    tok=  13
+   mh-audit-trail       local  OK    tok=  12
+   sh-rpo               local  OK    tok=   6
+   sh-pci               local  OK    tok=   8
+   sh-oncall            local  OK    tok=   7
+   sh-replication       local  MISS  tok=   6
+   gl-risks             global OK    tok=  39
+   gl-ownership         global OK    tok=  68
+   gl-policies          global OK    tok=  99
+   correct: 15/16
+
+8. By query kind
+   kind        bm25-top1  bm25-top3  graph-local  graph-global  hybrid
+   single-hop       3/4       3/4          3/4           3/4       3/4
+   multi-hop        0/9       0/9          9/9           9/9       9/9
+   global           0/3       0/3          0/3           3/3       3/3
+   note: graph-global is run on every kind as an ablation; it answers
+   local questions too, but it reads every community summary each time.
+
+9. Multi-hop traces
+   [mh-audit-team] seeds=('audit logs',) hops=2
+      Ledger database stores audit logs.
+      Ledger database owned by Data Platform team.
+      -> Data Platform team
+   [mh-report-chain] seeds=('Data Platform team',) hops=2
+      Data Platform team led by Sam Okafor.
+      Sam Okafor reports to Marcus Webb.
+      -> Marcus Webb
+   [mh-audit-trail] seeds=('Ledger database', 'audit logs') hops=2
+      Ledger database stores audit logs.
+      Ledger database owned by Data Platform team.
+      -> Data Platform team
+
+10. Cost and latency
+   ingest:  $0.0119 one-time, 3720 ms (52 sentences, 3 communities)
+   bm25:    $0.0016 for 16 queries, 25.2 tokens/query, 9 ms/query
+   hybrid:  $0.0067 for 16 queries, 21.2 tokens/query, 179 ms/query
+   global map reads 834 summary tokens for 3 global queries
+   amortised at    100 queries: $0.000119/query ingest + $0.000418/query answer
+   amortised at   1000 queries: $0.000012/query ingest + $0.000418/query answer
+   amortised at  10000 queries: $0.000001/query ingest + $0.000418/query answer
+
+11. Ablations
+   local 1-hop:      5/13 local queries (multi-hop chains need depth 2+)
+   local on global:  0/3 (global questions have no entity seed)
+   bm25 top-6:       6/16 (more recall, more context, still no synthesis)
+
+12. When graphs win and lose
+   win:  multi-hop chains, ownership and hierarchy, alias-heavy
+         paraphrases, global synthesis over communities
+   lose: single-fact lookup (BM25 is already right and cheaper),
+         tiny corpora (build cost dominates), fast-changing data
+         (the graph needs re-extraction), extraction errors
+         (a missing edge breaks the chain silently)
+
+==============================================================================

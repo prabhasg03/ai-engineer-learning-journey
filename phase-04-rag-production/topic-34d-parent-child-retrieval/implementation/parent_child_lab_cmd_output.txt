@@ -1,0 +1,83 @@
+==============================================================================
+TOPIC 34d - PARENT-CHILD RETRIEVAL LAB
+==============================================================================
+
+1. Corpus and hierarchy
+   documents: 3
+   parents (sections): 8
+   children (sentences): 49
+   flat chunks: {120: 37, 180: 29, 300: 25, 600: 12}
+   parent tokens: 811, child tokens: 811
+   tokens per parent: mean 101.4, max 581
+   tokens per child: mean 16.6, max 31
+
+2. Index shape and storage
+   child vectors: 49 (one per child)
+   parent records: 8 (stored once, not embedded)
+   flat vectors: 120->37, 180->29, 300->25, 600->12
+   parent text bytes: 5,532
+   child text bytes:  5,491
+   mapping bytes:     4,035
+   hierarchy total:   15,058
+   flat 180 bytes:    5,511 (text stored once, no parent copy)
+   storage overhead vs flat 180: 2.73x
+
+3. Child -> parent lookup cost
+   in-process dict: 94 ns/lookup
+   postgres primary key: ~0.5 ms (assumption, not measured)
+   object-store GET: ~30 ms (assumption, not measured)
+   the lookup is cheap; the parent fetch can dominate
+
+4. Completeness and token cost
+   variant                        complete coverage  section avg tok tok/complete
+   flat 120                          1/9      0.380    6/9      12.6        113.0
+   flat 180                          3/9      0.522    7/9      25.2         75.7
+   flat 300                          4/9      0.648    7/9      37.1         83.5
+   flat 600                          7/9      0.922    8/9      88.9        114.3
+   flat 180 + prefix                 3/9      0.522    8/9      25.7         77.0
+   child only                        1/9      0.356    9/9       8.8         79.0
+   parent only (512-token window)    6/9      0.759    6/9      37.8         56.7
+   child bare -> parent              6/9      0.744    6/9     157.8        236.7
+   child -> parent                   9/9      1.000    9/9      94.9         94.9
+
+5. Worked example: SEV1 requirements (4 required facts)
+   flat 180 top chunk: 'SEV1 incidents page the primary on-call immediately. The response target is 15 minutes. The incident commander must open a bridge within 10 minutes.'
+      missing: ['20 minutes', '5 business days']
+   child top chunk:    'The response target is 15 minutes.'
+      indexed as:      'SEV1 Response. The response target is 15 minutes.'
+      missing: ['10 minutes', '20 minutes', '5 business days']
+   parent returned:    acme-policy::sev1-response
+      missing: []
+   tokens: flat 23, child 6, parent 43
+
+6. Buried fact beyond the parent embedding window
+   parent tokens: 581
+   answer inside first 512 tokens: False
+   parent-only top: acme-policy::data-retention (complete: no)
+   parent-only missing facts: ['one percent', 'Platform Lead']
+   child->parent top: ops-manual::platform-operations (complete: yes)
+   child->parent missing facts: []
+
+7. When hierarchy wins
+   - the answer needs several facts that live in different child chunks
+   - the question is broad: 'what are the requirements', 'what is the policy'
+   - the parent fits in the answer context budget
+   - child matching is more precise than embedding a long, multi-topic parent
+   - the parent is longer than the embedding model's window, so parent-only truncates
+
+8. When hierarchy loses
+   - the answer is a single fact that fits in one small chunk
+   - latency and storage are tight and parent fetches cross a network boundary
+   - parents are huge and multiple parents are needed; the context budget explodes
+   - the document has no reliable section structure, so parents are arbitrary
+   - child chunks are so small that they lose the terms the query uses (34c prefix helps)
+
+9. What parent-child does not fix
+   - a wrong child match expands to the wrong parent
+   - child chunks can still be lexically incomplete (34c)
+   - parents can exceed the answer context budget
+   - stale parent mappings survive document version changes
+   - multi-parent answers need several parent fetches
+   - it does not recover documents that were never ingested
+
+==============================================================================

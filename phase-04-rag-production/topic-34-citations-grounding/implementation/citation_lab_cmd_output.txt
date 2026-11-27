@@ -1,0 +1,67 @@
+Topic 34 - citations and grounding: span validity, support, faithfulness
+documents=5 claims=10
+
+span verification (offsets are the contract):
+  valid citation:      span_ok=True quote_ok=True support=SUPPORTS
+  wrong offsets:       span_ok=False quote_ok=True
+  fabricated quote:    span_ok=False quote_ok=False
+
+claim audit:
+  claim          label        score  span quote  faith  reasons
+  c-supported    SUPPORTS      1.00  True  True    yes  claim depends on the cited evidence
+  c-phone        SUPPORTS      1.00  True  True    yes  claim depends on the cited evidence
+  c-number       CONTRADICTS   0.25  True  True      -  number conflict: claim=['10'] evidence=['5']
+  c-negation     CONTRADICTS   0.25  True  True      -  universal claim vs restrictive evidence
+  c-fabricated   NEUTRAL       1.00 False  True      -  at least one citation has invalid offsets
+  c-wrong-doc    NEUTRAL       0.00  True  True      -  no shared entity
+  c-cherry       SUPPORTS      0.83  True  True    yes  claim depends on the cited evidence; 1 uncited sentence(s) contradict the claim
+  c-memory       SUPPORTS      1.00  True  True     NO  claim survives removal of the cited evidence (post-hoc citation)
+  c-weak         NEUTRAL       0.00  True  True      -  no shared entity
+  c-paraphrase   SUPPORTS      0.75  True  True    yes  claim depends on the cited evidence
+
+answer-level metrics:
+  citation precision = 0.500  (valid spans / all citations)
+  citation recall    = 0.400  (supported claims / all claims)
+  faithfulness       = 0.750  (supported claims that need the evidence)
+  grounded           = False
+  labels             = {'SUPPORTS': 5, 'CONTRADICTS': 2, 'NEUTRAL': 3}
+
+abstention decisions:
+  c-supported    expected=SUPPORTS     got=SUPPORTS     action=ANSWER   all claims supported and faithful
+  c-phone        expected=SUPPORTS     got=SUPPORTS     action=ANSWER   all claims supported and faithful
+  c-number       expected=CONTRADICTS  got=CONTRADICTS  action=ABSTAIN  no supported claim (labels=CONTRADICTS; best-score=0.25)
+  c-negation     expected=CONTRADICTS  got=CONTRADICTS  action=ABSTAIN  no supported claim (labels=CONTRADICTS; best-score=0.25)
+  c-fabricated   expected=NEUTRAL      got=NEUTRAL      action=ABSTAIN  citation does not point at the quoted source span
+  c-wrong-doc    expected=NEUTRAL      got=NEUTRAL      action=ABSTAIN  no supported claim (labels=NEUTRAL; best-score=0.00)
+  c-cherry       expected=CONTRADICTS  got=SUPPORTS     action=ABSTAIN  cited span supports the claim but uncited counter-evidence contradicts it
+  c-memory       expected=SUPPORTS     got=SUPPORTS     action=ABSTAIN  supported claim was cited post-hoc; evidence did not cause the answer
+  c-weak         expected=NEUTRAL      got=NEUTRAL      action=ABSTAIN  no supported claim (labels=NEUTRAL; best-score=0.00)
+  c-paraphrase   expected=SUPPORTS     got=SUPPORTS     action=ANSWER   all claims supported and faithful
+
+cherry-picking: the cited span supports the claim, another sentence does not
+  claim: Returns are accepted within 30 days for phones.
+  cited: Standard returns are accepted within 30 days in original packaging.
+  counter-evidence: Phones have a 7 day return window and must have activation lock removed.
+
+post-hoc rationalization probe:
+  c-supported: faithful=True  claim depends on the cited evidence
+  c-memory: faithful=False  claim survives removal of the cited evidence (post-hoc citation)
+
+threshold sweep (per-claim, supported-vs-not accuracy):
+  threshold  answer  partial  abstain  label-acc
+       0.30       3        0        7      0.900
+       0.40       3        0        7      0.900
+       0.50       3        0        7      0.900
+       0.55       3        0        7      0.900
+       0.60       3        0        7      0.900
+       0.70       3        0        7      0.900
+       0.80       2        0        8      0.900
+
+rendered answer with span-level citations:
+Standard returns are accepted within 30 days. [1]
+Phones must have activation lock removed. [2]
+
+[1] returns:0-67 "Standard returns are accepted within 30 days in original packaging."
+[2] returns:68-140 "Phones have a 7 day return window and must have activation lock removed."
+
+[exit code = 0]
