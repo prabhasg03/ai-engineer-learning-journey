@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException, Query, status
+from fastapi import APIRouter, Header, HTTPException, Query, Request, status
 
-from sourceline.api.deps import get_pool, get_request_id, get_settings
+from sourceline.api.deps import get_pool, get_settings
 from sourceline.config import Settings
 from sourceline.persistence.repositories import (
     ChunkRepository,
@@ -29,7 +29,7 @@ def _require_admin(settings: Settings, authorization: str | None) -> None:
 
 @router.post("/v1/admin/reindex")
 def admin_reindex(
-    request: Any,
+    request: Request,
     authorization: str | None = Header(default=None),
     scope: str = Query(default="changed"),
     confirm_full: bool = Query(default=False),
@@ -62,7 +62,7 @@ def admin_reindex(
 
 @router.get("/v1/admin/runs/{run_id}")
 def admin_run_status(
-    request: Any,
+    request: Request,
     run_id: str,
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
@@ -79,7 +79,7 @@ def admin_run_status(
 
 
 @router.get("/v1/admin/stats")
-def admin_stats(request: Any, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+def admin_stats(request: Request, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     settings: Settings = get_settings(request)
     _require_admin(settings, authorization)
     pool = get_pool(request)

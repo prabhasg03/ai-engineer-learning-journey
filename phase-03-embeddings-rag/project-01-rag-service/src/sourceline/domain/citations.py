@@ -65,6 +65,15 @@ def _split_sentences(text: str) -> list[str]:
     return sentences
 
 
+def split_sentences(text: str) -> list[str]:
+    """Public sentence splitter shared by validation and the local answerer.
+
+    Keeping one implementation means the local extractive provider produces
+    sentences that the citation validator splits exactly the same way.
+    """
+    return _split_sentences(text)
+
+
 def _is_factual(sentence: str) -> bool:
     if len(sentence.split()) < _MIN_FACTUAL_WORDS:
         return False
@@ -132,4 +141,4 @@ def validate_citations(
     )
 
 
-__all__ = ["validate_citations", "CitationValidation", "extract_markers"]
+__all__ = ["validate_citations", "CitationValidation", "extract_markers", "split_sentences"]

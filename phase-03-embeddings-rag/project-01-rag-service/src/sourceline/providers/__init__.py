@@ -1,16 +1,25 @@
 """Provider registry and factory functions.
 
-Selects the fake provider in tests (``SOURCELINE_ENV=test`` without real keys) and
-the OpenAI-compatible provider otherwise.
+Selection order:
+
+1. ``ENV=test`` without a key → deterministic **fake** providers (fixed knowledge base,
+   used by the offline test suite).
+2. Local/demo mode (``PROVIDER_MODE=local``, or ``auto`` without a key) → deterministic
+   **local** providers that work over the real corpus with no network.
+3. Otherwise → the **OpenAI-compatible** adapter (OpenAI, Azure OpenAI, Ollama, vLLM…).
 """
 
 from __future__ import annotations
 
-from typing import Any
-
 from sourceline.config import Settings
 from sourceline.providers.base import ChatProvider, EmbeddingProvider
 from sourceline.providers.fake import FakeChatProvider, FakeEmbeddingProvider
+from sourceline.providers.local import (
+    LOCAL_CHAT_MODEL,
+    LOCAL_EMBEDDING_MODEL,
+    LocalChatProvider,
+    LocalEmbeddingProvider,
+)
 from sourceline.providers.openai_compatible import (
     OpenAICompatibleChatProvider,
     OpenAICompatibleEmbeddingProvider,
@@ -22,12 +31,16 @@ def build_embedding_provider(settings: Settings) -> EmbeddingProvider:
         return FakeEmbeddingProvider(
             dimensions=settings.EMBEDDING_DIMENSIONS, model=settings.EMBEDDING_MODEL
         )
+    if settings.use_local_providers:
+        return LocalEmbeddingProvider(settings)
     return OpenAICompatibleEmbeddingProvider(settings)
 
 
 def build_chat_provider(settings: Settings) -> ChatProvider:
     if settings.is_test and not settings.OPENAI_API_KEY:
         return FakeChatProvider(model=settings.CHAT_MODEL)
+    if settings.use_local_providers:
+        return LocalChatProvider(settings, max_words=settings.MAX_WORDS)
     return OpenAICompatibleChatProvider(settings)
 
 
@@ -38,16 +51,10 @@ __all__ = [
     "EmbeddingProvider",
     "FakeChatProvider",
     "FakeEmbeddingProvider",
+    "LOCAL_CHAT_MODEL",
+    "LOCAL_EMBEDDING_MODEL",
+    "LocalChatProvider",
+    "LocalEmbeddingProvider",
     "OpenAICompatibleChatProvider",
     "OpenAICompatibleEmbeddingProvider",
 ]
-
-# Backwards-compatible aliases imported lazily to avoid hard dependency on httpx
-# in offline unit tests that never reach the real provider.
-try:  # pragma: no cover - real-provider path
-    from sourceline.providers.openai_compatible import (  # noqa: F401
-        OpenAICompatibleChatProvider,
-        OpenAICompatibleEmbeddingProvider,
-    )
-except Exception:  # pragma: no cover
-    pass

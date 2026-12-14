@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Path, Query, status
+from fastapi import APIRouter, HTTPException, Path, Query, Request, status
 
-from sourceline.api.deps import get_pool, get_request_id
+from sourceline.api.deps import get_pool
 from sourceline.persistence.repositories import ChunkRepository, DocumentRepository
 
 router = APIRouter(tags=["documents"])
@@ -14,7 +14,7 @@ router = APIRouter(tags=["documents"])
 
 @router.get("/v1/documents")
 def list_documents(
-    request: Any,
+    request: Request,
     phase: int | None = Query(default=None, ge=1, le=4),
     topic: int | None = Query(default=None, ge=1, le=64),
     doc_type: str | None = Query(default=None),
@@ -43,7 +43,7 @@ def list_documents(
 
 @router.get("/v1/documents/{doc_id:path}")
 def document_detail(
-    request: Any,
+    request: Request,
     doc_id: str = Path(...),
 ) -> dict[str, Any]:
     pool = get_pool(request)

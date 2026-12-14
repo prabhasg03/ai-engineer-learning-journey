@@ -8,6 +8,7 @@ from sourceline.config import Settings, load_config
 BASE = dict(
     _env_file=None,
     ENV="local",
+    PROVIDER_MODE="openai",
     DATABASE_URL="postgresql://sourceline:sourceline@127.0.0.1:5432/sourceline",
     ADMIN_TOKEN="admin-token",
 )
@@ -91,3 +92,32 @@ def test_load_config_accepts_overrides():
     settings = load_config(_env_file=None, ENV="test", OPENAI_API_KEY="")
     assert settings.ENV == "test"
     assert settings.is_test is True
+
+
+def test_local_mode_uses_local_models_in_profile_key():
+    settings = make_settings(PROVIDER_MODE="local")
+    assert settings.use_local_providers is True
+    assert settings.effective_embedding_model == "local-hash-v1"
+    assert settings.effective_chat_model == "local-extractive-v1"
+    assert settings.PROFILE_KEY == "markdown-h2-v1|1200|150|local-hash-v1|1536"
+
+
+def test_auto_mode_without_key_uses_local_providers():
+    settings = make_settings(PROVIDER_MODE="auto", OPENAI_API_KEY="")
+    assert settings.use_local_providers is True
+    assert settings.provider_label == "local"
+
+
+def test_auto_mode_with_key_uses_openai_providers():
+    settings = make_settings(PROVIDER_MODE="auto", OPENAI_API_KEY="sk-test")
+    assert settings.use_local_providers is False
+    assert settings.provider_label == "openai-compatible"
+
+
+def test_hosted_mode_rejects_local_providers():
+    with pytest.raises(ValidationError):
+        make_settings(
+            ENV="hosted",
+            PROVIDER_MODE="local",
+            DAILY_BUDGET_USD=5,
+        )

@@ -52,6 +52,10 @@ class Settings(BaseSettings):
     LOG_FORMAT: Literal["json", "console"] = "json"
 
     # Providers (OpenAI-compatible)
+    # ``auto`` (default) uses OpenAI-compatible providers when a key is present and the
+    # deterministic local providers otherwise. ``local`` forces the offline providers, which is
+    # what the one-command demo launcher uses so it works without an API key.
+    PROVIDER_MODE: Literal["auto", "openai", "local"] = "auto"
     OPENAI_API_KEY: str = ""
     OPENAI_BASE_URL: str = "https://api.openai.com/v1"
     EMBEDDING_MODEL: str = "text-embedding-3-small"
@@ -189,17 +193,32 @@ class Settings(BaseSettings):
                     "SOURCELINE_DAILY_BUDGET_USD must be greater than 0 when "
                     "SOURCELINE_ENV=hosted."
                 )
+            if self.PROVIDER_MODE != "openai" and not self.OPENAI_API_KEY:
+                raise ValueError(
+                    "Hosted deployments require SOURCELINE_OPENAI_API_KEY; the offline local "
+                    "providers are for the demo only."
+                )
         return self
 
     # ------------------------------------------------------------------
     # Derived values
     # ------------------------------------------------------------------
     @property
+    def effective_embedding_model(self) -> str:
+        """Model name actually used by the active provider."""
+        return "local-hash-v1" if self.use_local_providers else self.EMBEDDING_MODEL
+
+    @property
+    def effective_chat_model(self) -> str:
+        """Chat model name actually used by the active provider."""
+        return "local-extractive-v1" if self.use_local_providers else self.CHAT_MODEL
+
+    @property
     def PROFILE_KEY(self) -> str:  # noqa: N802 - stable external contract
         """The embedding profile key stored on every document, chunk, and index-state row."""
         return (
             f"{self.CHUNKER_VERSION}|{self.CHUNK_TARGET_CHARS}|{self.CHUNK_OVERLAP_CHARS}|"
-            f"{self.EMBEDDING_MODEL}|{self.EMBEDDING_DIMENSIONS}"
+            f"{self.effective_embedding_model}|{self.EMBEDDING_DIMENSIONS}"
         )
 
     @property
@@ -223,6 +242,28 @@ class Settings(BaseSettings):
     @property
     def is_test(self) -> bool:
         return self.ENV == "test"
+
+    @property
+    def use_local_providers(self) -> bool:
+        """Whether to use the deterministic offline providers.
+
+        Tests use the fake providers (which answer from a tiny fixed knowledge base); the
+        local providers are a real, corpus-grounded extractive implementation used by the
+        offline demo so the service works without an API key.
+        """
+        if self.is_test:
+            return False
+        if self.PROVIDER_MODE == "local":
+            return True
+        if self.PROVIDER_MODE == "openai":
+            return False
+        return not bool(self.OPENAI_API_KEY)
+
+    @property
+    def provider_label(self) -> str:
+        if self.is_test:
+            return "fake"
+        return "local" if self.use_local_providers else "openai-compatible"
 
     # Backwards-compatible aliases for the first config draft. New code should use the documented
     # names above.
@@ -260,10 +301,12 @@ class Settings(BaseSettings):
 
     def require_provider_credentials(self) -> None:
         """Fail with a readable message when a real provider call is attempted without a key."""
+        if self.use_local_providers:
+            return
         if not self.OPENAI_API_KEY and not self.is_test:
             raise ValueError(
-                "SOURCELINE_OPENAI_API_KEY is required for provider calls. Set it in .env or use "
-                "SOURCELINE_ENV=test with the fake provider."
+                "SOURCELINE_OPENAI_API_KEY is required for provider calls. Set it in .env, use "
+                "SOURCELINE_PROVIDER_MODE=local, or use SOURCELINE_ENV=test with the fake provider."
             )
 
 

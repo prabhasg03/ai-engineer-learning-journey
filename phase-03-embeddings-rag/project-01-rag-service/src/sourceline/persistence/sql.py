@@ -65,9 +65,10 @@ DOCUMENTS_BY_FILTER = """
 SELECT doc_id, title, doc_type, phase, topic, source_commit, content_hash,
        byte_size, word_count, chunk_count, profile_key, indexed_at, metadata
 FROM documents
-WHERE (%(phase)s IS NULL OR phase = %(phase)s)
-  AND (%(topic)s IS NULL OR topic = %(topic)s)
-  AND (%(doc_type)s IS NULL OR doc_type = %(doc_type)s)
+WHERE (%(phase)s::smallint IS NULL OR phase = %(phase)s::smallint)
+  AND (%(topic)s::smallint IS NULL OR topic = %(topic)s::smallint)
+  AND (%(doc_type)s::text IS NULL OR doc_type = %(doc_type)s::text)
+  AND (%(path_prefix)s::text IS NULL OR doc_id LIKE %(path_prefix)s::text || '%%')
 ORDER BY doc_id
 """
 
@@ -108,16 +109,29 @@ ON CONFLICT (chunk_id) DO UPDATE SET
 
 CHUNKS_BY_DOC = """
 SELECT chunk_id, chunk_key, ordinal, heading_path, content_hash,
-       start_line, end_line, token_count
+       start_line, end_line, token_count, char_count, content,
+       embedding, embedding_model, embedding_dimensions, profile_key
 FROM chunks
 WHERE doc_id = %(doc_id)s
 ORDER BY ordinal
 """
 
+CHUNK_DELETE_DOC = "DELETE FROM chunks WHERE doc_id = %(doc_id)s"
+
 CHUNK_DELETE_STALE = """
 DELETE FROM chunks
 WHERE doc_id = %(doc_id)s
   AND chunk_id <> ALL(%(keep)s::text[])
+"""
+
+CHUNK_DELETE_OTHER_PROFILES = """
+DELETE FROM chunks
+WHERE profile_key <> %(profile_key)s
+"""
+
+DOCUMENT_DELETE_OTHER_PROFILES = """
+DELETE FROM documents
+WHERE profile_key <> %(profile_key)s
 """
 
 CHUNK_RESOLVE = """
@@ -139,28 +153,32 @@ CHUNK_COUNT = "SELECT count(*) FROM chunks"
 
 CHUNK_EMBEDDING_FOR_QUERY_FILTER = """
 SELECT c.chunk_id, c.doc_id, c.heading_path, c.start_line, c.end_line,
-       c.token_count, 1 - (c.embedding <=> %(vector)s) AS score
+       c.token_count, 1 - (c.embedding <=> %(vector)s::vector) AS score
 FROM chunks c
 JOIN documents d USING (doc_id)
 WHERE c.profile_key = %(profile_key)s
-  AND (%(phase)s IS NULL OR d.phase = %(phase)s)
-  AND (%(topic)s IS NULL OR d.topic = %(topic)s)
-  AND (%(doc_type)s IS NULL OR d.doc_type = %(doc_type)s)
-  AND (%(path_prefix)s IS NULL OR c.doc_id LIKE %(path_prefix)s || '%')
-ORDER BY c.embedding <=> %(vector)s, c.chunk_id
+  AND (%(phase)s::smallint IS NULL OR d.phase = %(phase)s::smallint)
+  AND (%(topic)s::smallint IS NULL OR d.topic = %(topic)s::smallint)
+  AND (%(doc_type)s::text IS NULL OR d.doc_type = %(doc_type)s::text)
+  AND (%(path_prefix)s::text IS NULL OR c.doc_id LIKE %(path_prefix)s::text || '%%')
+ORDER BY c.embedding <=> %(vector)s::vector, c.chunk_id
 LIMIT %(candidate_k)s
 """
 
 LEXICAL_FALLBACK = """
 SELECT c.chunk_id, c.doc_id, c.heading_path, c.start_line, c.end_line,
-       ts_rank_cd(to_tsvector('english', c.content), %(query)s) AS score
+       c.token_count, c.content, c.profile_key,
+       ts_rank_cd(to_tsvector('english', c.content),
+                  websearch_to_tsquery('english', %(query)s)) AS score
 FROM chunks c
 JOIN documents d USING (doc_id)
 WHERE c.profile_key = %(profile_key)s
-  AND (%(phase)s IS NULL OR d.phase = %(phase)s)
-  AND (%(topic)s IS NULL OR d.topic = %(topic)s)
-  AND (%(doc_type)s IS NULL OR d.doc_type = %(doc_type)s)
-ORDER BY score DESC
+  AND (%(phase)s::smallint IS NULL OR d.phase = %(phase)s::smallint)
+  AND (%(topic)s::smallint IS NULL OR d.topic = %(topic)s::smallint)
+  AND (%(doc_type)s::text IS NULL OR d.doc_type = %(doc_type)s::text)
+  AND (%(path_prefix)s::text IS NULL OR c.doc_id LIKE %(path_prefix)s::text || '%%')
+  AND websearch_to_tsquery('english', %(query)s) @@ to_tsvector('english', c.content)
+ORDER BY score DESC, c.chunk_id
 LIMIT %(candidate_k)s
 """
 
@@ -183,7 +201,7 @@ INSERT INTO index_state (
 )
 VALUES (
     true, %(profile_key)s, %(embedding_model)s, %(embedding_dimensions)s,
-    %(chunker_version)s, %(status)s, now(), %(source_commit)s,
+    %(chunker_version)s, %(status)s, %(built_at)s, %(source_commit)s,
     %(document_count)s, %(chunk_count)s, now()
 )
 ON CONFLICT (singleton) DO UPDATE SET
@@ -307,7 +325,10 @@ __all__ = [
     "DOCUMENT_COUNT",
     "CHUNK_UPSERT",
     "CHUNKS_BY_DOC",
+    "CHUNK_DELETE_DOC",
     "CHUNK_DELETE_STALE",
+    "CHUNK_DELETE_OTHER_PROFILES",
+    "DOCUMENT_DELETE_OTHER_PROFILES",
     "CHUNK_RESOLVE",
     "CHUNKS_BY_IDS",
     "CHUNK_COUNT",

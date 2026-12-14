@@ -39,16 +39,21 @@ def _expected_migration() -> str | None:
 
 
 def _provider_checks(settings: Settings) -> dict[str, Any]:
-    configured = bool(settings.OPENAI_API_KEY) or settings.is_test
+    configured = (
+        settings.use_local_providers
+        or bool(settings.OPENAI_API_KEY)
+        or settings.is_test
+    )
     return {
         "embedding": {
             "configured": configured,
-            "model": settings.EMBEDDING_MODEL,
+            "model": settings.effective_embedding_model,
         },
         "chat": {
             "configured": configured,
-            "model": settings.CHAT_MODEL,
+            "model": settings.effective_chat_model,
         },
+        "mode": settings.provider_label,
     }
 
 
@@ -260,3 +265,44 @@ def ready(request: Request) -> JSONResponse:
         request.state, "request_id", "req_" + "0" * 32
     )
     return response
+
+
+@router.get("/v1/stats")
+def stats(request: Request) -> JSONResponse:
+    """Small public summary used by the demo UI."""
+    settings: Settings = request.app.state.settings
+    pool = getattr(request.app.state, "pool", None)
+    if pool is None:
+        return JSONResponse(
+            status_code=503,
+            content={"error": {"code": "database_unavailable"}},
+        )
+    try:
+        with pool.connection(timeout=3.0) as connection:
+            document_row = connection.execute(
+                "SELECT count(*) FROM documents"
+            ).fetchone()
+            chunk_row = connection.execute("SELECT count(*) FROM chunks").fetchone()
+            index_row = connection.execute(
+                "SELECT profile_key, status, built_at, source_commit "
+                "FROM index_state WHERE singleton = true"
+            ).fetchone()
+    except Exception:
+        return JSONResponse(
+            status_code=503,
+            content={"error": {"code": "database_unavailable"}},
+        )
+    return JSONResponse(
+        status_code=200,
+        content={
+            "document_count": int(document_row[0]) if document_row else 0,
+            "chunk_count": int(chunk_row[0]) if chunk_row else 0,
+            "index": {
+                "profile": str(index_row[0]) if index_row else None,
+                "status": str(index_row[1]) if index_row else None,
+                "built_at": _iso(index_row[2]) if index_row else None,
+                "source_commit": str(index_row[3]) if index_row and index_row[3] else None,
+            },
+            "providers": _provider_checks(settings),
+        },
+    )

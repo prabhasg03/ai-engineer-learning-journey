@@ -1,7 +1,11 @@
 """Query orchestration: validate -> embed -> retrieve -> dedupe/order/budget ->
 generate -> validate -> respond/abstain.
 
-Reference: docs/retrieval-and-answering.md.
+The pipeline is deliberately linear and synchronous; the FastAPI route runs it in the
+threadpool. Every stage records its own timing, and every refusal is a typed abstention
+rather than an exception.
+
+Reference: ``docs/retrieval-and-answering.md``, ``docs/api-contract.md`` §4.
 """
 
 from __future__ import annotations
@@ -15,14 +19,16 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from psycopg.types.json import Jsonb
+
 from sourceline.config import Settings, load_config
 from sourceline.domain.abstention import (
-    INDEX_NOT_READY,
-    INDEX_PROFILE_MISMATCH,
-    NO_CANDIDATES,
+    ABSTENTION_ANSWER,
+    INVALID_MODEL_OUTPUT,
     NO_BLOCK_FITS_BUDGET,
+    NO_CANDIDATES,
     TOP_SCORE_BELOW_FLOOR,
-    Abstention,
+    UNGROUND_ANSWER,
     pre_abstain,
     post_abstain,
 )
@@ -36,8 +42,13 @@ from sourceline.domain.prompt import (
     sanitise_evidence,
 )
 from sourceline.domain.tokens import TokenBudget, count_tokens
-from sourceline.domain.validation import markers_match_output, parse_model_output
-from sourceline.errors import ValidationError
+from sourceline.domain.validation import parse_model_output
+from sourceline.errors import (
+    IndexNotReadyError,
+    IndexProfileMismatchError,
+    UpstreamUnavailableError,
+    ValidationError,
+)
 from sourceline.persistence import sql
 from sourceline.persistence.pool import pooled_connection
 from sourceline.persistence.repositories import (
@@ -47,14 +58,23 @@ from sourceline.persistence.repositories import (
     QueryLogRepository,
 )
 from sourceline.providers import build_chat_provider, build_embedding_provider
-from sourceline.resilience import CircuitBreaker, RetryExhaustedError, RetryPolicy, retry
+from sourceline.providers.local import synthesise_extractive_answer
+from sourceline.resilience import (
+    CircuitBreaker,
+    RetryExhaustedError,
+    RetryPolicy,
+    retry,
+)
 
 LOGGER = logging.getLogger(__name__)
 
 _NORMALIZE_RE = re.compile(r"\s+")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _ALLOWED_FILTERS = {"phase", "topic", "doc_type", "path_prefix"}
+_ALLOWED_DOC_TYPES = {"notes", "meta", "readme", "other"}
 _PATH_PREFIX_MAX = 200
+_EXCERPT_CHARS = 240
+_CLOSEST_SOURCES = 3
 
 
 @dataclass
@@ -65,6 +85,7 @@ class RetrievedChunk:
     start_line: int
     end_line: int
     content: str
+    content_hash: str
     token_count: int
     score: float
 
@@ -72,7 +93,7 @@ class RetrievedChunk:
 @dataclass
 class AssemblyDebug:
     retrieved: list[dict[str, Any]] = field(default_factory=list)
-    deduplicated: list[dict[str, Any]] = field(default_factory=list)
+    deduplicated: list[str] = field(default_factory=list)
     dropped: list[dict[str, Any]] = field(default_factory=list)
     order: list[str] = field(default_factory=list)
     prompted: list[str] = field(default_factory=list)
@@ -86,7 +107,10 @@ class QueryResult:
     abstained: bool
     grounded: bool
     degraded: dict[str, Any] | None
+    request_id: str = ""
+    abstention_reason: str | None = None
     citations: list[dict[str, Any]] = field(default_factory=list)
+    closest_sources: list[dict[str, Any]] = field(default_factory=list)
     usage: dict[str, Any] = field(default_factory=dict)
     timings_ms: dict[str, int] = field(default_factory=dict)
     index: dict[str, Any] = field(default_factory=dict)
@@ -95,7 +119,7 @@ class QueryResult:
 
 
 class QueryService:
-    """Full query path orchestration."""
+    """One query request: retrieval, grounding, refusal, and logging."""
 
     def __init__(
         self,
@@ -123,239 +147,342 @@ class QueryService:
         question: str,
         filters: Mapping[str, Any] | None = None,
         request_id: str | None = None,
+        top_k: int | None = None,
         debug: bool = False,
     ) -> QueryResult:
-        request_id = request_id or ("req_" + hashlib.sha256(question.encode()).hexdigest()[:16])
-        t0 = time.monotonic()
+        started = time.monotonic()
+        request_id = request_id or _new_request_id(question)
         timings: dict[str, int] = {}
-        result: QueryResult | None = None
 
-        try:
-            question, resolved_filters = self._validate(question, filters)
-            t1 = time.monotonic()
-            timings["validate_ms"] = int((t1 - t0) * 1000)
+        def mark(name: str, since: float) -> float:
+            now = time.monotonic()
+            timings[name] = int((now - since) * 1000)
+            return now
 
-            profile_key, index_info = self._resolve_profile()
-            if profile_key is None:
-                code = index_info["code"] if index_info else INDEX_NOT_READY
-                if code == INDEX_PROFILE_MISMATCH:
-                    raise ValidationError("index profile mismatch")
-                raise ValidationError("index not ready")
-            timings["index_resolve_ms"] = int((time.monotonic() - t1) * 1000)
+        question, resolved_filters = self._validate(question, filters)
+        cursor = mark("validate", started)
 
-            vector, degraded = self._embed_query_or_lexical(question)
-            t2 = time.monotonic()
-            timings["embed_ms"] = int((t2 - t1) * 1000)
+        profile_key, index_info = self._resolve_profile()
+        cursor = mark("index", cursor)
 
-            chunks = self._retrieve(vector, profile_key, resolved_filters, degraded)
-            t3 = time.monotonic()
-            timings["retrieve_ms"] = int((t3 - t2) * 1000)
+        vector, degraded = self._embed_query_or_lexical(question)
+        cursor = mark("embed", cursor)
 
-            # Dedupe.
-            deduped, dedup_dropped = self._dedupe(chunks)
-            for d in dedup_dropped:
-                pass
+        retrieved = self._retrieve(
+            vector,
+            question,
+            profile_key,
+            resolved_filters,
+            degraded,
+        )
+        cursor = mark("retrieve", cursor)
 
-            # Order (sandwich).
-            ordered = self._sandwich_order(deduped)
-            order_ids = [c.chunk_id for c in ordered]
-
-            # Resolve documents for headers.
-            docs = self._documents({c.doc_id for c in ordered})
-
-            # Budget + pack evidence.
-            budget = prompt_budget(
-                self.settings,
-                system_prompt=build_system_prompt(self.settings),
-                question=question,
-            )
-            evidence_budget = budget.evidence_budget
-
-            blocks: list[tuple[str, str]] = []
-            for chunk in ordered:
-                doc = docs.get(chunk.doc_id, {})
-                header = block_header(
-                    marker=0,
-                    title=str(doc.get("title", chunk.doc_id)),
-                    doc_id=chunk.doc_id,
-                    start_line=chunk.start_line,
-                    end_line=chunk.end_line,
-                    heading_path=chunk.heading_path,
-                )
-                blocks.append((chunk.chunk_id, header + sanitise_evidence(chunk.content)))
-
-            packed = pack_evidence(blocks, budget=TokenBudgetLike(evidence_budget))
-            t4 = time.monotonic()
-            timings["assemble_ms"] = int((t4 - t3) * 1000)
-
-            if not packed.selected:
-                abst = pre_abstain(NO_BLOCK_FITS_BUDGET)
-                result = self._build_result(
-                    answer=abst.to_dict()["answer"],
-                    abstained=True,
-                    grounded=False,
-                    degraded=degraded,
-                    reason=abst.reason,
-                    timings=timings,
-                    profile_key=profile_key,
-                    index_info=index_info,
-                    request_id=request_id,
-                    debug=AssemblyDebug(
-                        used_tokens=packed.used_tokens,
-                        budget_tokens=evidence_budget,
-                    ),
-                )
-                return result
-
-            # Assign contiguous markers 1..n after budgeting.
-            prompted_ids: list[str] = []
-            evidence_blocks: list[dict[str, Any]] = []
-            for position, (block_id, _text) in enumerate(packed.selected, start=1):
-                chunk = next(c for c in ordered if c.chunk_id == block_id)
-                doc = docs.get(chunk.doc_id, {})
-                prompted_ids.append(block_id)
-                evidence_blocks.append(
+        # Score floor: the retrieval already returns the best candidates; apply the
+        # calibrated floor before dedupe so a low-quality candidate never reaches the
+        # prompt. Lexical scores live on a different scale and use their own floor.
+        floor = (
+            self.settings.LEXICAL_SCORE_FLOOR
+            if degraded and degraded.get("mode") == "lexical"
+            else self.settings.SCORE_FLOOR
+        )
+        above_floor: list[RetrievedChunk] = []
+        dropped: list[dict[str, Any]] = []
+        for chunk in retrieved:
+            if chunk.score < floor:
+                dropped.append(
                     {
-                        "marker": position,
                         "chunk_id": chunk.chunk_id,
-                        "doc_id": chunk.doc_id,
-                        "title": str(doc.get("title", chunk.doc_id)),
-                        "heading": chunk.heading_path,
-                        "start_line": chunk.start_line,
-                        "end_line": chunk.end_line,
-                        "content": chunk.content,
-                        "score": chunk.score,
+                        "reason": "score_floor",
+                        "score": round(chunk.score, 6),
                     }
                 )
+                continue
+            above_floor.append(chunk)
 
-            # Build the prompt.
-            system_prompt = build_system_prompt(self.settings)
-            user_message = assemble_user_message(
-                [
-                    {
-                        "marker": b["marker"],
-                        "title": b["title"],
-                        "doc_id": b["doc_id"],
-                        "start_line": b["start_line"],
-                        "end_line": b["end_line"],
-                        "heading_path": b["heading"],
-                        "content": b["content"],
-                    }
-                    for b in evidence_blocks
-                ],
-                question,
-            )
-            t5 = time.monotonic()
-
-            # Generate (with one repair).
-            model_output, gen_degraded = self._generate(
-                system_prompt, user_message, len(evidence_blocks), degraded
-            )
-            degraded = degraded or gen_degraded
-            t6 = time.monotonic()
-            timings["generate_ms"] = int((t6 - t5) * 1000)
-
-            # Validate citations.
-            validation = validate_citations(
-                answer=model_output.answer,
-                n_blocks=len(evidence_blocks),
-                abstained=model_output.abstained,
-                abstention_reason=model_output.abstention_reason,
-            )
-            t7 = time.monotonic()
-            timings["validate_ms"] = int((t7 - t6) * 1000)
-
-            if not validation.grounded:
-                abst = post_abstain(
-                    model_output.abstention_reason or "ungrounded_answer"
-                )
-                result = self._build_result(
-                    answer=ABSTENTION_ANSWER,
-                    abstained=True,
-                    grounded=False,
-                    degraded=degraded,
-                    reason=abst.reason,
+        if not retrieved:
+            return self._finish(
+                request_id=request_id,
+                question=question,
+                result=self._abstain_result(
+                    reason=NO_CANDIDATES,
                     timings=timings,
                     profile_key=profile_key,
                     index_info=index_info,
                     request_id=request_id,
-                    debug=AssemblyDebug(
-                        retrieved=[c.__dict__ for c in chunks],
-                        deduplicated=[c.chunk_id for c in deduped],
-                        dropped=dedup_dropped,
-                        order=order_ids,
-                        prompted=prompted_ids,
-                        used_tokens=packed.used_tokens,
-                        budget_tokens=evidence_budget,
-                    ),
-                )
-                return result
-
-            # Build citations from DB (authoritative).
-            citations = self._build_citations(
-                [b["chunk_id"] for b in evidence_blocks], ordered, docs
-            )
-
-            result = self._build_result(
-                answer=model_output.answer,
-                abstained=False,
-                grounded=True,
-                degraded=degraded,
-                reason=None,
-                citations=citations,
-                timings=timings,
-                profile_key=profile_key,
-                index_info=index_info,
-                request_id=request_id,
-                model_output=model_output,
-                evidence_blocks=evidence_blocks,
-                debug=AssemblyDebug(
-                    retrieved=[c.__dict__ for c in chunks],
-                    deduplicated=[c.chunk_id for c in deduped],
-                    dropped=dedup_dropped,
-                    order=order_ids,
-                    prompted=prompted_ids,
-                    used_tokens=packed.used_tokens,
-                    budget_tokens=evidence_budget,
+                    degraded=degraded,
+                    debug=AssemblyDebug(),
+                    started=started,
                 ),
+                profile_key=profile_key,
+                filters=resolved_filters,
+                retrieved=[],
+                prompted=[],
+                cited=[],
+                top_score=None,
             )
-            return result
+        if not above_floor:
+            closest = self._closest_sources(retrieved)
+            debug = AssemblyDebug(
+                retrieved=_debug_rows(retrieved),
+                dropped=dropped,
+            )
+            return self._finish(
+                request_id=request_id,
+                question=question,
+                result=self._abstain_result(
+                    reason=TOP_SCORE_BELOW_FLOOR,
+                    timings=timings,
+                    profile_key=profile_key,
+                    index_info=index_info,
+                    request_id=request_id,
+                    degraded=degraded,
+                    debug=debug,
+                    closest_sources=closest,
+                    started=started,
+                ),
+                profile_key=profile_key,
+                filters=resolved_filters,
+                retrieved=_debug_rows(retrieved),
+                prompted=[],
+                cited=[],
+                top_score=retrieved[0].score if retrieved else None,
+            )
 
-        except ValidationError as exc:
-            # Fail closed: return an abstention-shaped error result.
-            elapsed = int((time.monotonic() - t0) * 1000)
-            timings["total_ms"] = elapsed
-            return QueryResult(
-                answer=str(exc),
-                abstained=True,
-                grounded=False,
-                degraded=None,
-                citations=[],
-                usage={},
-                timings_ms=timings,
-                index={},
-                model={},
-                debug=AssemblyDebug(),
+        # Dedupe identical text (same content hash) and keep the highest-scoring copy.
+        deduped, dedupe_dropped = self._dedupe(above_floor)
+        dropped.extend(dedupe_dropped)
+
+        # Deterministic order: score desc, then chunk id. Cap to top_k.
+        limit = top_k or self.settings.TOP_K
+        limit = max(1, min(limit, self.settings.TOP_K))
+        ranked = sorted(deduped, key=lambda c: (-c.score, c.chunk_id))
+        for extra in ranked[limit:]:
+            dropped.append(
+                {
+                    "chunk_id": extra.chunk_id,
+                    "reason": "top_k",
+                    "score": round(extra.score, 6),
+                }
             )
-        except Exception as exc:  # noqa: BLE001 - top-level guard
-            LOGGER.exception("query failed")
-            elapsed = int((time.monotonic() - t0) * 1000)
-            timings["total_ms"] = elapsed
-            return QueryResult(
-                answer="query failed",
-                abstained=True,
-                grounded=False,
-                degraded=None,
-                citations=[],
-                usage={},
-                timings_ms=timings,
-                index={},
-                model={},
-                debug=AssemblyDebug(),
+        selected = ranked[:limit]
+        cursor = mark("rank", cursor)
+
+        if not selected:
+            return self._finish(
+                request_id=request_id,
+                question=question,
+                result=self._abstain_result(
+                    reason=NO_CANDIDATES,
+                    timings=timings,
+                    profile_key=profile_key,
+                    index_info=index_info,
+                    request_id=request_id,
+                    degraded=degraded,
+                    debug=AssemblyDebug(retrieved=_debug_rows(retrieved), dropped=dropped),
+                    started=started,
+                ),
+                profile_key=profile_key,
+                filters=resolved_filters,
+                retrieved=_debug_rows(retrieved),
+                prompted=[],
+                cited=[],
+                top_score=retrieved[0].score if retrieved else None,
             )
+
+        docs = self._documents({chunk.doc_id for chunk in selected})
+
+        # Build the exact evidence texts and pack them into the token budget.
+        budget = prompt_budget(
+            self.settings,
+            system_prompt=build_system_prompt(self.settings),
+            question=question,
+        )
+        blocks: list[tuple[str, str]] = []
+        by_id = {chunk.chunk_id: chunk for chunk in selected}
+        for chunk in selected:
+            doc = docs.get(chunk.doc_id, {})
+            header = block_header(
+                marker=0,
+                title=str(doc.get("title", chunk.doc_id)),
+                doc_id=chunk.doc_id,
+                start_line=chunk.start_line,
+                end_line=chunk.end_line,
+                heading_path=chunk.heading_path,
+            )
+            blocks.append((chunk.chunk_id, header + sanitise_evidence(chunk.content)))
+
+        packed = pack_evidence(blocks, budget=budget)
+        cursor = mark("assemble", cursor)
+
+        if not packed.selected:
+            for block_id, _text in blocks:
+                dropped.append({"chunk_id": block_id, "reason": "budget"})
+            return self._finish(
+                request_id=request_id,
+                question=question,
+                result=self._abstain_result(
+                    reason=NO_BLOCK_FITS_BUDGET,
+                    timings=timings,
+                    profile_key=profile_key,
+                    index_info=index_info,
+                    request_id=request_id,
+                    degraded=degraded,
+                    debug=AssemblyDebug(
+                        retrieved=_debug_rows(retrieved),
+                        deduplicated=[c.chunk_id for c in selected],
+                        dropped=dropped,
+                        order=[c.chunk_id for c in selected],
+                        used_tokens=packed.used_tokens,
+                        budget_tokens=budget.evidence_budget,
+                    ),
+                    started=started,
+                ),
+                profile_key=profile_key,
+                filters=resolved_filters,
+                retrieved=_debug_rows(retrieved),
+                prompted=[],
+                cited=[],
+                top_score=retrieved[0].score if retrieved else None,
+            )
+
+        # Contiguous markers 1..n are assigned after budgeting; the evidence order is
+        # the ranking order, not the sandwich order, so citations are predictable.
+        evidence_blocks: list[dict[str, Any]] = []
+        for marker, (block_id, _text) in enumerate(packed.selected, start=1):
+            chunk = by_id[block_id]
+            doc = docs.get(chunk.doc_id, {})
+            evidence_blocks.append(
+                {
+                    "marker": marker,
+                    "chunk_id": chunk.chunk_id,
+                    "doc_id": chunk.doc_id,
+                    "title": str(doc.get("title", chunk.doc_id)),
+                    "heading": chunk.heading_path,
+                    "heading_path": chunk.heading_path,
+                    "start_line": chunk.start_line,
+                    "end_line": chunk.end_line,
+                    "content": chunk.content,
+                    "score": chunk.score,
+                }
+            )
+
+        system_prompt = build_system_prompt(self.settings)
+        user_message = assemble_user_message(evidence_blocks, question)
+
+        model_output, generate_degraded = self._generate(
+            system_prompt, user_message, len(evidence_blocks)
+        )
+        degraded = generate_degraded or degraded
+        cursor = mark("generate", cursor)
+
+        if model_output is None:
+            return self._finish(
+                request_id=request_id,
+                question=question,
+                result=self._abstain_result(
+                    reason=INVALID_MODEL_OUTPUT,
+                    timings=timings,
+                    profile_key=profile_key,
+                    index_info=index_info,
+                    request_id=request_id,
+                    degraded=degraded,
+                    debug=self._debug(
+                        retrieved,
+                        deduped,
+                        dropped,
+                        evidence_blocks,
+                        packed,
+                        budget,
+                    ),
+                    started=started,
+                ),
+                profile_key=profile_key,
+                filters=resolved_filters,
+                retrieved=_debug_rows(retrieved),
+                prompted=[b["chunk_id"] for b in evidence_blocks],
+                cited=[],
+                top_score=retrieved[0].score if retrieved else None,
+            )
+
+        validation = validate_citations(
+            answer=model_output.answer,
+            n_blocks=len(evidence_blocks),
+            abstained=model_output.abstained,
+            abstention_reason=model_output.abstention_reason,
+        )
+        mark("validate", cursor)
+
+        if model_output.abstained or not validation.grounded:
+            reason = (
+                model_output.abstention_reason
+                if model_output.abstained
+                else UNGROUND_ANSWER
+            )
+            return self._finish(
+                request_id=request_id,
+                question=question,
+                result=self._abstain_result(
+                    reason=reason or "insufficient_evidence",
+                    timings=timings,
+                    profile_key=profile_key,
+                    index_info=index_info,
+                    request_id=request_id,
+                    degraded=degraded,
+                    debug=self._debug(
+                        retrieved,
+                        deduped,
+                        dropped,
+                        evidence_blocks,
+                        packed,
+                        budget,
+                    ),
+                    closest_sources=self._closest_sources(selected),
+                    started=started,
+                ),
+                profile_key=profile_key,
+                filters=resolved_filters,
+                retrieved=_debug_rows(retrieved),
+                prompted=[b["chunk_id"] for b in evidence_blocks],
+                cited=[],
+                top_score=retrieved[0].score if retrieved else None,
+            )
+
+        citations = self._build_citations(evidence_blocks, index_info)
+        usage = self._usage(system_prompt, user_message, model_output.answer, packed, budget)
+        timings["total"] = int((time.monotonic() - started) * 1000)
+
+        result = QueryResult(
+            answer=model_output.answer,
+            abstained=False,
+            grounded=True,
+            degraded=degraded,
+            request_id=request_id,
+            abstention_reason=None,
+            citations=citations,
+            usage=usage,
+            timings_ms=timings,
+            index=index_info,
+            model=self._models(),
+            debug=self._debug(
+                retrieved, deduped, dropped, evidence_blocks, packed, budget
+            )
+            if debug
+            else None,
+        )
+        return self._finish(
+            request_id=request_id,
+            question=question,
+            result=result,
+            profile_key=profile_key,
+            filters=resolved_filters,
+            retrieved=_debug_rows(retrieved),
+            prompted=[b["chunk_id"] for b in evidence_blocks],
+            cited=citations,
+            top_score=retrieved[0].score if retrieved else None,
+        )
 
     # ------------------------------------------------------------------
-    # Stages
+    # Validation and readiness
     # ------------------------------------------------------------------
     def _validate(
         self,
@@ -374,37 +501,92 @@ class QueryService:
 
         resolved_filters: dict[str, Any] | None = None
         if filters:
+            unknown = set(filters) - _ALLOWED_FILTERS
+            if unknown:
+                raise ValidationError(
+                    f"unknown filter keys: {sorted(unknown)}"
+                )
             resolved_filters = {}
-            for key in _ALLOWED_FILTERS:
-                if key in filters:
-                    value = filters[key]
-                    if key == "path_prefix":
-                        if not isinstance(value, str) or len(value) > _PATH_PREFIX_MAX:
-                            raise ValidationError("path_prefix must be a string <= 200 chars")
-                        if ".." in value or "%" in value or "_" in value:
-                            raise ValidationError("path_prefix must not contain .. % or _")
-                        resolved_filters[key] = value
-                    elif key in ("phase", "topic"):
-                        if value is not None:
-                            value = int(value)
-                            if key == "phase" and not 1 <= value <= 4:
-                                raise ValidationError("phase must be 1..4")
-                            if key == "topic" and not 1 <= value <= 64:
-                                raise ValidationError("topic must be 1..64")
-                            resolved_filters[key] = value
-                    else:
-                        resolved_filters[key] = value
+            for key, value in filters.items():
+                if value is None:
+                    continue
+                if key == "path_prefix":
+                    if not isinstance(value, str) or len(value) > _PATH_PREFIX_MAX:
+                        raise ValidationError(
+                            "path_prefix must be a string <= 200 chars"
+                        )
+                    if ".." in value or "%" in value or "_" in value:
+                        raise ValidationError(
+                            "path_prefix must not contain .. % or _"
+                        )
+                    resolved_filters[key] = value
+                elif key in ("phase", "topic"):
+                    try:
+                        number = int(value)
+                    except (TypeError, ValueError) as exc:
+                        raise ValidationError(f"{key} must be an integer") from exc
+                    if key == "phase" and not 1 <= number <= 4:
+                        raise ValidationError("phase must be 1..4")
+                    if key == "topic" and not 1 <= number <= 64:
+                        raise ValidationError("topic must be 1..64")
+                    resolved_filters[key] = number
+                else:  # doc_type
+                    if not isinstance(value, str) or value not in _ALLOWED_DOC_TYPES:
+                        raise ValidationError(
+                            f"doc_type must be one of {sorted(_ALLOWED_DOC_TYPES)}"
+                        )
+                    resolved_filters[key] = value
         return question, resolved_filters
 
+    def _resolve_profile(self) -> tuple[str, dict[str, Any]]:
+        row = IndexStateRepository(self._pool).row()
+        if row is None:
+            raise IndexNotReadyError("index has not been built; run ingestion first")
+        profile_key = str(row["profile_key"])
+        status = str(row["status"])
+        if status != "ready":
+            raise IndexNotReadyError(f"index is {status}; retry after ingestion completes")
+        if profile_key != self.settings.PROFILE_KEY:
+            raise IndexProfileMismatchError(
+                "stored index profile does not match the configured embedding profile",
+                details={
+                    "stored": profile_key,
+                    "configured": self.settings.PROFILE_KEY,
+                    "remediation": "run a full reindex",
+                },
+            )
+        built_at = row.get("built_at")
+        built_iso = None
+        if built_at is not None:
+            built_iso = (
+                built_at.isoformat().replace("+00:00", "Z")
+                if hasattr(built_at, "isoformat")
+                else str(built_at)
+            )
+        index_info = {
+            "profile": profile_key,
+            "built_at": built_iso,
+            "document_count": int(row.get("document_count") or 0),
+            "chunk_count": int(row.get("chunk_count") or 0),
+            "source_commit": str(row["source_commit"])
+            if row.get("source_commit")
+            else None,
+            "status": status,
+        }
+        return profile_key, index_info
+
+    # ------------------------------------------------------------------
+    # Embedding and retrieval
+    # ------------------------------------------------------------------
     def _embed_query(self, question: str) -> list[float]:
         embedder = build_embedding_provider(self.settings)
+        policy = RetryPolicy(max_attempts=3, base_seconds=0.4, cap_seconds=3.0)
 
         def call() -> list[float]:
             return embedder.embed([question])[0]
 
-        policy = RetryPolicy(max_attempts=3, base_seconds=0.4, cap_seconds=3.0)
-        vector = retry(call, policy=policy, classify_fn=lambda e: e)
-        if not vector or all(v == 0 for v in vector):
+        vector = self._embed_breaker.call(lambda: retry(call, policy=policy))
+        if not vector or all(value == 0.0 for value in vector):
             raise ValidationError("query embedding is a zero vector")
         if len(vector) != self.settings.EMBEDDING_DIMENSIONS:
             raise ValidationError(
@@ -417,59 +599,45 @@ class QueryService:
         self, question: str
     ) -> tuple[list[float] | None, dict[str, Any] | None]:
         try:
-            vector = self._embed_breaker.call(lambda: self._embed_query(question))
-            return vector, None
-        except RetryExhaustedError:
+            return self._embed_query(question), None
+        except (RetryExhaustedError, ValidationError) as exc:
             if self.settings.LEXICAL_FALLBACK:
+                LOGGER.warning("embedding unavailable; lexical fallback: %s", exc)
                 return None, {"mode": "lexical", "reason": "embedding_unavailable"}
-            raise
-
-    def _resolve_profile(self) -> tuple[str | None, dict[str, Any] | None]:
-        repo = IndexStateRepository(self._pool)
-        row = repo.row()
-        if row is None:
-            return None, {"code": INDEX_NOT_READY, "retryable": True}
-        profile_key = str(row["profile_key"])
-        if profile_key != self.settings.PROFILE_KEY:
-            return None, {"code": INDEX_PROFILE_MISMATCH, "retryable": False}
-        status = str(row["status"])
-        if status != "ready":
-            return None, {"code": INDEX_NOT_READY, "retryable": True}
-        index_info = {
-            "profile": profile_key,
-            "built_at": str(row["built_at"]) if row["built_at"] else None,
-            "document_count": int(row["document_count"]),
-            "chunk_count": int(row["chunk_count"]),
-            "source_commit": str(row["source_commit"]) if row["source_commit"] else None,
-            "status": status,
-        }
-        return profile_key, index_info
+            raise UpstreamUnavailableError(
+                "embedding provider unavailable and lexical fallback is disabled",
+                details={"error": str(exc)[:200]},
+            ) from exc
 
     def _retrieve(
         self,
         vector: list[float] | None,
+        question: str,
         profile_key: str,
         filters: dict[str, Any] | None,
         degraded: dict[str, Any] | None,
     ) -> list[RetrievedChunk]:
-        if degraded and degraded.get("mode") == "lexical":
-            return self._retrieve_lexical(profile_key, filters)
         if vector is None:
-            return []
+            return self._retrieve_lexical(question, profile_key, filters)
         return self._retrieve_dense(vector, profile_key, filters)
 
     def _retrieve_dense(
-        self, vector: list[float], profile_key: str, filters: dict[str, Any] | None
+        self,
+        vector: list[float],
+        profile_key: str,
+        filters: dict[str, Any] | None,
     ) -> list[RetrievedChunk]:
         filters = filters or {}
+        encoded = "[" + ",".join(f"{value:.7f}" for value in vector) + "]"
         with pooled_connection(self._pool) as connection:
             connection.execute(
-                f"SET LOCAL hnsw.ef_search = {self.settings.EF_SEARCH}"
+                "SELECT set_config('hnsw.ef_search', %(ef)s, false)",
+                {"ef": str(self.settings.EF_SEARCH)},
             )
             cursor = connection.execute(
                 sql.CHUNK_EMBEDDING_FOR_QUERY_FILTER,
                 {
-                    "vector": "[" + ",".join(f"{v:.6f}" for v in vector) + "]",
+                    "vector": encoded,
                     "profile_key": profile_key,
                     "phase": filters.get("phase"),
                     "topic": filters.get("topic"),
@@ -478,100 +646,123 @@ class QueryService:
                     "candidate_k": self.settings.CANDIDATE_K,
                 },
             )
-            chunk_rows = [
-                {
-                    "chunk_id": str(r[0]),
-                    "doc_id": str(r[1]),
-                    "heading_path": str(r[2]),
-                    "start_line": int(r[3]),
-                    "end_line": int(r[4]),
-                    "token_count": int(r[5]),
-                    "score": float(r[6]),
-                }
-                for r in cursor.fetchall()
-            ]
-        # Resolve content for each chunk.
-        chunk_ids = [r["chunk_id"] for r in chunk_rows]
-        contents = self._resolve_contents(chunk_ids)
-        return [
-            RetrievedChunk(
-                chunk_id=r["chunk_id"],
-                doc_id=r["doc_id"],
-                heading_path=r["heading_path"],
-                start_line=r["start_line"],
-                end_line=r["end_line"],
-                content=contents.get(r["chunk_id"], ""),
-                token_count=r["token_count"],
-                score=r["score"],
+            rows = cursor.fetchall()
+
+        chunks: list[RetrievedChunk] = []
+        resolved = self._resolve_contents([str(row[0]) for row in rows])
+        for row in rows:
+            chunk_id = str(row[0])
+            stored = resolved.get(chunk_id, {})
+            chunks.append(
+                RetrievedChunk(
+                    chunk_id=chunk_id,
+                    doc_id=str(row[1]),
+                    heading_path=str(row[2]),
+                    start_line=int(row[3]),
+                    end_line=int(row[4]),
+                    content=str(stored.get("content", "")),
+                    content_hash=str(stored.get("content_hash") or ""),
+                    token_count=int(row[5]),
+                    score=float(row[6]),
+                )
             )
-            for r in chunk_rows
-        ]
+        return chunks
 
     def _retrieve_lexical(
-        self, profile_key: str, filters: dict[str, Any] | None
+        self,
+        question: str,
+        profile_key: str,
+        filters: dict[str, Any] | None,
     ) -> list[RetrievedChunk]:
-        # Placeholder lexical path: return empty so the service degrades cleanly.
-        return []
+        filters = filters or {}
+        with pooled_connection(self._pool) as connection:
+            cursor = connection.execute(
+                sql.LEXICAL_FALLBACK,
+                {
+                    "query": question,
+                    "profile_key": profile_key,
+                    "phase": filters.get("phase"),
+                    "topic": filters.get("topic"),
+                    "doc_type": filters.get("doc_type"),
+                    "path_prefix": filters.get("path_prefix"),
+                    "candidate_k": self.settings.CANDIDATE_K,
+                },
+            )
+            rows = cursor.fetchall()
 
-    def _resolve_contents(self, chunk_ids: list[str]) -> dict[str, str]:
+        return [
+            RetrievedChunk(
+                chunk_id=str(row[0]),
+                doc_id=str(row[1]),
+                heading_path=str(row[2]),
+                start_line=int(row[3]),
+                end_line=int(row[4]),
+                content=str(row[6]),
+                content_hash=hashlib.sha256(str(row[6]).encode("utf-8")).hexdigest(),
+                token_count=int(row[5]),
+                score=float(row[7]),
+            )
+            for row in rows
+        ]
+
+    def _resolve_contents(self, chunk_ids: list[str]) -> dict[str, dict[str, Any]]:
         if not chunk_ids:
             return {}
-        repo = ChunkRepository(self._pool)
-        rows = repo.resolve(chunk_ids, preserve_order=False)
-        return {str(r["chunk_id"]): str(r["content"]) for r in rows}
+        rows = ChunkRepository(self._pool).resolve(chunk_ids, preserve_order=False)
+        return {
+            str(row["chunk_id"]): {
+                "content": str(row["content"]),
+                "content_hash": str(row.get("content_hash") or ""),
+            }
+            for row in rows
+        }
 
     def _documents(self, doc_ids: set[str]) -> dict[str, dict[str, Any]]:
         if not doc_ids:
             return {}
         repo = DocumentRepository(self._pool)
-        rows: dict[str, dict[str, Any]] = {}
-        for doc_id in doc_ids:
+        documents: dict[str, dict[str, Any]] = {}
+        for doc_id in sorted(doc_ids):
             row = repo.by_id(doc_id)
             if row:
-                rows[doc_id] = row
-        return rows
+                documents[doc_id] = row
+        return documents
 
+    # ------------------------------------------------------------------
+    # Dedupe, ordering, prompt, generation, citations
+    # ------------------------------------------------------------------
     @staticmethod
-    def _dedupe(chunks: list[RetrievedChunk]) -> tuple[list[RetrievedChunk], list[dict[str, Any]]]:
+    def _dedupe(
+        chunks: list[RetrievedChunk],
+    ) -> tuple[list[RetrievedChunk], list[dict[str, Any]]]:
         dropped: list[dict[str, Any]] = []
-        seen: set[str] = set()
         kept: list[RetrievedChunk] = []
+        seen: dict[str, str] = {}
         for chunk in chunks:
-            key = _norm_key(chunk)
+            key = chunk.content_hash or _content_key(chunk.content)
             if key in seen:
-                kept_id = next((c.chunk_id for c in kept if _norm_key(c) == key), chunk.chunk_id)
-                dropped.append({"chunk_id": chunk.chunk_id, "reason": "duplicate", "kept": kept_id})
+                dropped.append(
+                    {
+                        "chunk_id": chunk.chunk_id,
+                        "reason": "duplicate",
+                        "kept": seen[key],
+                    }
+                )
                 continue
-            seen.add(key)
+            seen[key] = chunk.chunk_id
             kept.append(chunk)
         return kept, dropped
-
-    @staticmethod
-    def _sandwich_order(chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
-        ordered = sorted(chunks, key=lambda c: (-c.score, c.chunk_id))
-        result: list[RetrievedChunk] = []
-        left, right = 0, len(ordered) - 1
-        toggle = True
-        while left <= right:
-            if toggle:
-                result.append(ordered[left])
-                left += 1
-            else:
-                result.append(ordered[right])
-                right -= 1
-            toggle = not toggle
-        return result
 
     def _generate(
         self,
         system_prompt: str,
         user_message: str,
         n_blocks: int,
-        degraded: dict[str, Any] | None,
-    ) -> tuple[Any, dict[str, Any] | None]:
+    ) -> tuple[Any | None, dict[str, Any] | None]:
         chat = build_chat_provider(self.settings)
+        policy = RetryPolicy(max_attempts=2, base_seconds=0.4, cap_seconds=2.0)
 
-        def call() -> Any:
+        def call() -> dict[str, Any]:
             return chat.complete_json(
                 system=system_prompt,
                 user=user_message,
@@ -579,128 +770,218 @@ class QueryService:
                 max_output_tokens=self.settings.CHAT_MAX_OUTPUT_TOKENS,
             )
 
-        gen_degraded: dict[str, Any] | None = None
+        degraded: dict[str, Any] | None = None
         try:
-            output = self._chat_breaker.call(call)
-        except RetryExhaustedError:
-            gen_degraded = {"mode": "extractive", "reason": "llm_unavailable"}
-            # Extractive fallback: use top evidence as the answer.
-            output = _extractive_output(user_message, n_blocks)
-        return parse_model_output(output), gen_degraded
+            raw = self._chat_breaker.call(lambda: retry(call, policy=policy))
+        except Exception as exc:  # noqa: BLE001 - degrade instead of failing the request
+            LOGGER.warning("chat provider unavailable; extractive fallback: %s", exc)
+            raw = synthesise_extractive_answer(
+                user_message, max_words=self.settings.MAX_WORDS
+            )
+            degraded = {"mode": "extractive", "reason": "llm_unavailable"}
+
+        try:
+            return parse_model_output(raw), degraded
+        except ValueError as exc:
+            LOGGER.warning("invalid model output: %s", exc)
+            return None, degraded
 
     def _build_citations(
         self,
-        chunk_ids: list[str],
-        ordered: list[RetrievedChunk],
-        docs: dict[str, dict[str, Any]],
+        evidence_blocks: list[dict[str, Any]],
+        index_info: dict[str, Any],
     ) -> list[dict[str, Any]]:
-        repo = ChunkRepository(self._pool)
-        rows = repo.resolve(chunk_ids, preserve_order=True)
-        by_id = {str(r["chunk_id"]): r for r in rows}
+        source_base = self.settings.SOURCE_BASE_URL.rstrip("/")
+        commit = index_info.get("source_commit")
         citations: list[dict[str, Any]] = []
-        seen = set()
-        for chunk_id in chunk_ids:
-            if chunk_id in seen:
-                continue
-            seen.add(chunk_id)
-            row = by_id.get(chunk_id)
-            if not row:
-                continue
-            doc_id = str(row["doc_id"])
-            doc = docs.get(doc_id, {})
-            content = str(row["content"])
-            excerpt = content[:240]
-            citations.append(
-                {
-                    "chunk_id": chunk_id,
-                    "doc_id": doc_id,
-                    "title": str(doc.get("title", doc_id)),
-                    "heading": str(row["heading_path"]),
-                    "lines": [int(row["start_line"]), int(row["end_line"])],
-                    "excerpt": excerpt,
-                    "score": None,
-                }
-            )
+        for block in evidence_blocks:
+            content = str(block["content"])
+            citation: dict[str, Any] = {
+                "marker": int(block["marker"]),
+                "chunk_id": block["chunk_id"],
+                "doc_id": block["doc_id"],
+                "title": block["title"],
+                "heading": block["heading"],
+                "lines": [int(block["start_line"]), int(block["end_line"])],
+                "excerpt": content[:_EXCERPT_CHARS],
+                "score": round(float(block["score"]), 6),
+            }
+            if source_base and commit:
+                citation["url"] = (
+                    f"{source_base}/{block['doc_id']}"
+                    f"#L{block['start_line']}-L{block['end_line']}"
+                )
+            citations.append(citation)
         return citations
 
-    def _build_result(
+    def _usage(
+        self,
+        system_prompt: str,
+        user_message: str,
+        answer: str,
+        packed: Any,
+        budget: TokenBudget,
+    ) -> dict[str, Any]:
+        prompt_tokens = count_tokens(system_prompt) + count_tokens(user_message)
+        completion_tokens = count_tokens(answer)
+        return {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "evidence_tokens": int(packed.used_tokens),
+            "budget_tokens": int(budget.evidence_budget),
+            "estimated_cost_usd": 0.0,
+        }
+
+    def _models(self) -> dict[str, str]:
+        return {
+            "embedding": self.settings.effective_embedding_model,
+            "chat": self.settings.effective_chat_model,
+        }
+
+    # ------------------------------------------------------------------
+    # Result helpers
+    # ------------------------------------------------------------------
+    def _abstain_result(
         self,
         *,
-        answer: str,
-        abstained: bool,
-        grounded: bool,
-        degraded: dict[str, Any] | None,
-        reason: str | None,
-        citations: list[dict[str, Any]] | None = None,
+        reason: str,
         timings: dict[str, int],
         profile_key: str,
         index_info: dict[str, Any],
         request_id: str,
-        model_output: Any = None,
-        evidence_blocks: list[dict[str, Any]] | None = None,
-        debug: AssemblyDebug | None = None,
+        degraded: dict[str, Any] | None,
+        debug: AssemblyDebug,
+        closest_sources: list[dict[str, Any]] | None = None,
+        started: float,
     ) -> QueryResult:
-        elapsed = int((time.monotonic() - getattr(self, "_start_time", 0)) * 1000)
-        timings["total_ms"] = elapsed
-        usage = {}
-        if model_output is not None:
-            usage = {
-                "prompt_tokens": count_tokens(
-                    assemble_user_message(
-                        [
-                            {
-                                "marker": b["marker"],
-                                "title": b["title"],
-                                "doc_id": b["doc_id"],
-                                "start_line": b["start_line"],
-                                "end_line": b["end_line"],
-                                "heading_path": b["heading"],
-                                "content": b["content"],
-                            }
-                            for b in (evidence_blocks or [])
-                        ],
-                        "",
-                    )
-                ),
-                "completion_tokens": count_tokens(answer),
-            }
+        timings["total"] = int((time.monotonic() - started) * 1000)
         return QueryResult(
-            answer=answer,
-            abstained=abstained,
-            grounded=grounded,
+            answer=ABSTENTION_ANSWER,
+            abstained=True,
+            grounded=False,
             degraded=degraded,
-            citations=citations or [],
-            usage=usage,
+            request_id=request_id,
+            abstention_reason=reason,
+            citations=[],
+            closest_sources=closest_sources or [],
+            usage={
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "evidence_tokens": 0,
+                "budget_tokens": int(debug.budget_tokens),
+                "estimated_cost_usd": 0.0,
+            },
             timings_ms=timings,
             index=index_info,
-            model={
-                "embedding": build_embedding_provider(self.settings).model,
-                "chat": build_chat_provider(self.settings).model,
-            },
+            model=self._models(),
             debug=debug,
         )
 
+    def _debug(
+        self,
+        retrieved: list[RetrievedChunk],
+        deduped: list[RetrievedChunk],
+        dropped: list[dict[str, Any]],
+        evidence_blocks: list[dict[str, Any]],
+        packed: Any,
+        budget: TokenBudget,
+    ) -> AssemblyDebug:
+        return AssemblyDebug(
+            retrieved=_debug_rows(retrieved),
+            deduplicated=[chunk.chunk_id for chunk in deduped],
+            dropped=dropped,
+            order=[str(block["chunk_id"]) for block in evidence_blocks],
+            prompted=[str(block["chunk_id"]) for block in evidence_blocks],
+            used_tokens=int(packed.used_tokens),
+            budget_tokens=int(budget.evidence_budget),
+        )
 
-def _norm_key(chunk: RetrievedChunk) -> str:
-    normalized = re.sub(r"[^a-z0-9]+", " ", chunk.heading_path.lower())
-    return normalized.strip()[:60]
+    @staticmethod
+    def _closest_sources(chunks: list[RetrievedChunk]) -> list[dict[str, Any]]:
+        return [
+            {
+                "doc_id": chunk.doc_id,
+                "heading": chunk.heading_path,
+                "lines": [chunk.start_line, chunk.end_line],
+                "score": round(chunk.score, 6),
+            }
+            for chunk in chunks[:_CLOSEST_SOURCES]
+        ]
+
+    def _finish(
+        self,
+        *,
+        request_id: str,
+        question: str,
+        result: QueryResult,
+        profile_key: str,
+        filters: dict[str, Any] | None,
+        retrieved: list[dict[str, Any]],
+        prompted: list[str],
+        cited: list[dict[str, Any]],
+        top_score: float | None,
+    ) -> QueryResult:
+        """Best-effort query logging; never fails the request."""
+        try:
+            QueryLogRepository(self._pool).insert(
+                {
+                    "request_id": request_id,
+                    "question_sha256": hashlib.sha256(question.encode("utf-8")).hexdigest(),
+                    "question_redacted": question[:200]
+                    if self.settings.LOG_QUESTIONS
+                    else None,
+                    "filters": Jsonb(filters or {}),
+                    "retrieved": Jsonb(retrieved),
+                    "prompted": Jsonb(prompted),
+                    "cited": Jsonb([c["chunk_id"] for c in cited]),
+                    "answer_sha256": hashlib.sha256(
+                        result.answer.encode("utf-8")
+                    ).hexdigest(),
+                    "answer_redacted": result.answer[:400],
+                    "abstained": result.abstained,
+                    "abstention_reason": result.abstention_reason,
+                    "grounded": result.grounded,
+                    "degraded": Jsonb(result.degraded or {}),
+                    "top_score": top_score,
+                    "embed_ms": result.timings_ms.get("embed", 0),
+                    "retrieve_ms": result.timings_ms.get("retrieve", 0),
+                    "assemble_ms": result.timings_ms.get("assemble", 0),
+                    "generate_ms": result.timings_ms.get("generate", 0),
+                    "validate_ms": result.timings_ms.get("validate", 0),
+                    "total_ms": result.timings_ms.get("total", 0),
+                    "prompt_tokens": result.usage.get("prompt_tokens", 0),
+                    "completion_tokens": result.usage.get("completion_tokens", 0),
+                    "model": result.model.get("chat"),
+                    "profile_key": profile_key,
+                    "error_code": None,
+                }
+            )
+        except Exception:  # noqa: BLE001 - logging must not break a query
+            LOGGER.exception("failed to persist query log")
+        return result
 
 
-class TokenBudgetLike:
-    def __init__(self, evidence_budget: int) -> None:
-        self.evidence_budget = max(0, evidence_budget)
+def _new_request_id(question: str) -> str:
+    return "req_" + hashlib.sha256(question.encode("utf-8")).hexdigest()[:32]
 
 
-ABSTENTION_ANSWER = "I don't have enough evidence in the corpus to answer that."
+def _content_key(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
-def _extractive_output(user_message: str, n_blocks: int) -> dict[str, Any]:
-    return {
-        "answer": ABSTENTION_ANSWER,
-        "abstained": True,
-        "abstention_reason": "llm_unavailable",
-        "used_markers": [],
-    }
+def _debug_rows(chunks: list[RetrievedChunk]) -> list[dict[str, Any]]:
+    return [
+        {
+            "rank": rank,
+            "chunk_id": chunk.chunk_id,
+            "doc_id": chunk.doc_id,
+            "heading": chunk.heading_path,
+            "score": round(chunk.score, 6),
+        }
+        for rank, chunk in enumerate(chunks, start=1)
+    ]
 
 
-__all__ = ["QueryService", "QueryResult", "RetrievedChunk"]
+__all__ = ["QueryService", "QueryResult", "RetrievedChunk", "AssemblyDebug"]

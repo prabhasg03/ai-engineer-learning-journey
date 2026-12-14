@@ -1,0 +1,118 @@
+"""Offline tests for the deterministic local demo providers."""
+
+from __future__ import annotations
+
+import math
+
+from sourceline.config import Settings
+from sourceline.providers.local import (
+    LocalChatProvider,
+    LocalEmbeddingProvider,
+    content_terms,
+    embed_text,
+    synthesise_extractive_answer,
+)
+
+
+def _settings(**overrides) -> Settings:
+    values = {
+        "_env_file": None,
+        "ENV": "local",
+        "PROVIDER_MODE": "local",
+        "DATABASE_URL": "postgresql://sourceline:sourceline@127.0.0.1:55432/sourceline",
+        "ADMIN_TOKEN": "token",
+        "EMBEDDING_DIMENSIONS": 1536,
+    }
+    values.update(overrides)
+    return Settings(**values)
+
+
+def test_embedding_is_deterministic_and_normalised():
+    first = embed_text("pgvector stores vectors and searches them", 256)
+    second = embed_text("pgvector stores vectors and searches them", 256)
+    assert first == second
+    assert len(first) == 256
+    norm = math.sqrt(sum(value * value for value in first))
+    assert abs(norm - 1.0) < 1e-9
+
+
+def test_embedding_changes_with_text_but_keeps_dimensions():
+    a = embed_text("HNSW layers and ef_search", 256)
+    b = embed_text("citations and abstention", 256)
+    assert len(a) == len(b) == 256
+    assert a != b
+
+
+def test_empty_text_does_not_return_a_zero_vector():
+    vector = embed_text("", 64)
+    assert len(vector) == 64
+    assert any(value != 0.0 for value in vector)
+
+
+def test_embedding_provider_counts_calls_and_uses_configured_dimensions():
+    provider = LocalEmbeddingProvider(_settings(EMBEDDING_DIMENSIONS=32))
+    vectors = provider.embed(["one", "two"])
+    assert provider.call_count == 1
+    assert provider.model == "local-hash-v1"
+    assert provider.dimensions == 32
+    assert [len(vector) for vector in vectors] == [32, 32]
+
+
+def test_content_terms_drop_stopwords_and_stem_plurals():
+    terms = content_terms("The chunks are chunked and the retrievers retrieve")
+    assert "the" not in terms
+    assert "are" not in terms
+    assert "chunk" in terms
+    assert "retriever" in terms
+
+
+def _user_message() -> str:
+    return (
+        "<context>\n\n"
+        "[1] Topic 25 — pgvector — phase-03/topic-25/notes.md (lines 10-20) > HNSW\n"
+        "<evidence>\n"
+        "HNSW builds a multi-layer graph with sparse upper links. "
+        "A search enters at the top layer and descends. "
+        "Larger ef_search improves recall at the cost of latency.\n"
+        "</evidence>\n\n"
+        "[2] Topic 26 — RAG — phase-03/topic-26/notes.md (lines 5-9) > Citations\n"
+        "<evidence>\n"
+        "Every factual sentence carries a citation marker. "
+        "Answers without full citation coverage are rejected.\n"
+        "</evidence>\n"
+        "</context>\n\n"
+        "<question>\n"
+        "How does HNSW use ef_search?\n"
+        "</question>"
+    )
+
+
+def test_extractive_answer_is_cited_and_grounded_shape():
+    result = synthesise_extractive_answer(_user_message())
+    assert result["abstained"] is False
+    assert result["used_markers"] == [1]
+    assert "[1]" in result["answer"]
+    assert "ef_search" in result["answer"]
+
+
+def test_extractive_answer_abstains_without_evidence():
+    result = synthesise_extractive_answer(
+        "<context>\n</context>\n\n<question>\nWhat is the airspeed of a swallow?\n</question>"
+    )
+    assert result["abstained"] is True
+    assert result["abstention_reason"] == "insufficient_evidence"
+    assert result["used_markers"] == []
+
+
+def test_local_chat_provider_returns_extractive_json():
+    provider = LocalChatProvider(_settings(), max_words=50)
+    payload = provider.complete_json(
+        system="You are Sourceline.",
+        user=_user_message(),
+        temperature=0.0,
+        max_output_tokens=100,
+    )
+    assert provider.call_count == 1
+    assert provider.model == "local-extractive-v1"
+    assert payload["abstained"] is False
+    assert "[1]" in payload["answer"]
