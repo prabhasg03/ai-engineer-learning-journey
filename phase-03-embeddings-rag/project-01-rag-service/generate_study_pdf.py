@@ -101,7 +101,7 @@ story.append(P(
 ))
 story.append(Spacer(1, 0.15 * inch))
 story.append(P("<b>Repository:</b> phase-03-embeddings-rag/project-01-rag-service", body))
-story.append(P("<b>Language:</b> Python 3.12 &nbsp;|&nbsp; <b>Stack:</b> FastAPI, psycopg 3, pgvector, tiktoken, httpx", body))
+story.append(P("<b>Language:</b> Python 3.12 &nbsp;|&nbsp; <b>Stack:</b> FastAPI, psycopg 3, pgvector, tiktoken, httpx, React 18 + Vite", body))
 story.append(P("<b>Policy:</b> Hand-written throughout — no RAG frameworks, no ORMs, no generated scaffolding", body))
 story.append(Spacer(1, 0.25 * inch))
 story.append(P("Contents", h2))
@@ -115,10 +115,11 @@ story.append(bullets([
     "7. Resilience & failure handling (topic 19)",
     "8. API contract",
     "9. Evaluation harness",
-    "10. Configuration, deployment & runbook",
-    "11. Key module walkthrough",
-    "12. Testing strategy",
-    "13. Study notes: how to learn from this project",
+    "10. Configuration, local run & deployment",
+    "11. Offline providers & the React frontend",
+    "12. Key module walkthrough",
+    "13. Testing strategy",
+    "14. Study notes: how to learn from this project",
 ]))
 story.append(PageBreak())
 
@@ -139,6 +140,7 @@ story.append(bullets([
     "<b>Abstains</b> with a machine-readable reason when retrieval finds no evidence above the calibrated floor.",
     "<b>Exposes diagnostics</b> behind <tt>?debug=1</tt>: retrieved candidates, dedupe/budget drops, token accounting, per-stage latency.",
     "<b>Applies topic-19 failure handling</b> to every outbound call: error classification, bounded retries with full jitter + Retry-After, per-attempt deadlines, circuit breakers, idempotent ingestion, degraded modes.",
+    "<b>Runs offline</b>: deterministic local providers (hashed embedder + extractive answerer) plus a React UI served by FastAPI, so the demo works with no API key.",
 ]))
 story.append(P("Quality targets (measured after implementation):", body))
 story.append(section_table(
@@ -369,6 +371,7 @@ story.append(section_table(
     [
         ["GET /v1/health", "GET", "Liveness; 200 without DB"],
         ["GET /v1/ready", "GET", "Readiness; 503 with machine reason when index not ready"],
+        ["GET /v1/stats", "GET", "Public document/chunk counts, index status, provider mode"],
         ["POST /v1/query", "POST", "Grounded answer with citations (+ ?debug=1)"],
         ["GET /v1/documents", "GET", "List documents (phase/topic/type filters)"],
         ["GET /v1/documents/{id}", "GET", "Document detail + chunks"],
@@ -432,42 +435,90 @@ story.append(section_table(
 ))
 story.append(PageBreak())
 
-# ================= 10. CONFIG & DEPLOY =================
-story.append(P("10. Configuration, Deployment & Runbook", h1))
-story.append(P("Settings read from <tt>SOURCELINE_*</tt> env vars (and optional <tt>.env</tt>) via pydantic-settings.", body))
+# ================= 10. CONFIG & LOCAL RUN =================
+story.append(P("10. Configuration, Local Run & Deployment", h1))
+story.append(P("Settings read from <tt>SOURCELINE_*</tt> env vars (and optional <tt>.env</tt>) via pydantic-settings. "
+               "The embedding profile key is derived, never accepted from the environment.", body))
 story.append(section_table(
     ["Group", "Key variables"],
     [
-        ["Core", "ENV, DATABASE_URL, ADMIN_TOKEN, LOG_LEVEL, LOG_FORMAT"],
-        ["Providers", "OPENAI_API_KEY, OPENAI_BASE_URL, EMBEDDING_MODEL, CHAT_MODEL, timeouts"],
-        ["Retrieval", "TOP_K, CANDIDATE_K, EF_SEARCH, SCORE_FLOOR, CONTEXT_BUDGET_TOKENS"],
+        ["Core", "ENV, DATABASE_URL, ADMIN_TOKEN, LOG_LEVEL, LOG_FORMAT, PUBLIC_DEBUG"],
+        ["Providers", "PROVIDER_MODE (auto|openai|local), OPENAI_API_KEY, OPENAI_BASE_URL, EMBEDDING_MODEL, CHAT_MODEL"],
+        ["Retrieval", "TOP_K, CANDIDATE_K, EF_SEARCH, SCORE_FLOOR, LEXICAL_SCORE_FLOOR, CONTEXT_BUDGET_TOKENS"],
         ["Ops", "RATE_LIMIT_PER_MIN, CIRCUIT_FAILURE_THRESHOLD, RETRY_AFTER_CAP_SECONDS"],
         ["Corpus", "CORPUS_ROOT, SOURCE_BASE_URL, EXPECTED_COMMIT, CHUNKER_VERSION"],
     ],
     [1.3*inch, 4.8*inch],
 ))
 story.append(Spacer(1, 4))
-story.append(P("Docker quickstart (recommended for reviewers):", body))
+story.append(P("One-command local demo (Windows):", body))
 story.append(code_block(
-    "git clone <repo> && cd <repo>/phase-03-embeddings-rag/project-01-rag-service\n"
-    "cp .env.example .env   # add SOURCELINE_OPENAI_API_KEY + SOURCELINE_ADMIN_TOKEN\n"
-    "docker compose up -d db\n"
-    "docker compose run --rm api python -m sourceline.migrate\n"
-    "docker compose run --rm api python -m sourceline.ingest --root /corpus\n"
-    "docker compose up api\n"
-    "# then: curl -s http://127.0.0.1:8000/v1/query -d '{\"question\":\"...\"}'"
+    "run_local.bat    # Docker DB -> migrate -> npm build -> ingest -> open http://127.0.0.1:8000/\n"
+    "dev_local.bat    # API --reload + Vite dev server on :5173 (proxies /v1 -> :8000)\n"
+    "stop_local.bat   # stop the app windows and the DB container (volume kept)"
 ))
+story.append(P("The Compose database publishes host port 55432 (not 5432) so it does not collide with a "
+               "host PostgreSQL install. <tt>.env</tt> and <tt>.env.example</tt> use the same port.", body_small))
 story.append(Spacer(1, 4))
+story.append(P("Manual path (any OS) and Docker quickstart:", body))
+story.append(code_block(
+    "docker compose up -d db\n"
+    "cp .env.example .env   # PROVIDER_MODE=local for the offline demo, or add an API key\n"
+    "python -m pip install -e \".[dev]\"\n"
+    "python -m sourceline.migrate\n"
+    "python -m sourceline.ingest --root ../..\n"
+    "python -m uvicorn sourceline.main:app --host 127.0.0.1 --port 8000"
+))
 story.append(P("Runbook: migrate → ingest (changed) → start/roll API. A profile change is a maintenance window "
                "(full rebuild). Maintenance CLI handles retention (query_logs 30d, ingest_runs 90d, idempotency 24h).", body))
 story.append(PageBreak())
 
-# ================= 11. MODULES =================
-story.append(P("11. Key Module Walkthrough", h1))
+# ================= 11. OFFLINE PROVIDERS & FRONTEND =================
+story.append(P("11. Offline Providers & the React Frontend", h1))
+story.append(P("Provider selection is explicit:", body))
+story.append(section_table(
+    ["PROVIDER_MODE", "Behaviour", "Use"],
+    [
+        ["auto", "OpenAI-compatible when a key is present, local otherwise", "default for .env.example"],
+        ["local", "Deterministic hashed embedder + extractive answerer", "offline demo / CI"],
+        ["openai", "Requires the OpenAI-compatible adapter", "production / real model"],
+    ],
+    [1.1*inch, 3.4*inch, 1.6*inch],
+))
+story.append(Spacer(1, 5))
+story.append(P("<b>Local embedder.</b> <tt>providers/local.py</tt> normalises text, drops stopwords, stems simple plurals, "
+               "and hashes each term into a fixed 1536-dimension signed vector (L2-normalised). The same text always "
+               "maps to the same vector, so ingestion is reproducible and the demo needs no network. Cosine scores are "
+               "smaller than a trained model's, which is why the local profile sets a lower <tt>SCORE_FLOOR</tt>.", body))
+story.append(P("<b>Local answerer.</b> It parses the numbered <tt>&lt;evidence&gt;</tt> blocks, scores sentences against the "
+               "question terms, and emits an extractive answer where every sentence ends with the marker of the block it "
+               "came from. It abstains when nothing clears the overlap threshold. Because the answer is copied from "
+               "evidence, it is grounded by construction — the same citation validator still runs.", body))
+story.append(P("<b>Profile safety.</b> <tt>PROFILE_KEY</tt> uses <tt>effective_embedding_model</tt> (e.g. "
+               "<tt>local-hash-v1</tt>), so local vectors can never be silently mixed with OpenAI vectors. Switching "
+               "providers is therefore detected as a profile change and requires a full reindex.", body))
+story.append(Spacer(1, 4))
+story.append(P("Frontend (React 18 + Vite):", body))
+story.append(bullets([
+    "<b>Three tabs.</b> Ask (question, filters, citations, abstention card, optional debug payload), Documents "
+    "(browse documents and their chunks), and How it works (the pipeline explained).",
+    "<b>Citations and refusal are first-class UI.</b> Markers are highlighted in the answer; each citation card shows "
+    "title, path, heading, line range, score, excerpt, and a source link. A refusal shows the typed reason and the "
+    "closest sources, clearly labelled as not evidence.",
+    "<b>Same origin in production.</b> <tt>npm run build</tt> emits <tt>../static</tt>, which FastAPI mounts at <tt>/</tt>. "
+    "The dev server proxies <tt>/v1</tt> to the API. The Dockerfile builds the UI in a Node stage and copies the bundle "
+    "into the Python image.",
+    "<b>Live service summary.</b> The UI reads the public <tt>GET /v1/stats</tt> endpoint for document/chunk counts, "
+    "index status, and the active provider mode.",
+]))
+story.append(PageBreak())
+
+# ================= 12. MODULES =================
+story.append(P("12. Key Module Walkthrough", h1))
 story.append(section_table(
     ["Module", "Layer", "Responsibility"],
     [
-        ["config.py", "Foundation", "Validated settings + derived PROFILE_KEY"],
+        ["config.py", "Foundation", "Validated settings + derived PROFILE_KEY, provider mode"],
         ["domain/corpus.py", "Domain", "Discovery, normalisation, hashing, manifest"],
         ["domain/chunking.py", "Domain", "Structural Markdown chunker, exact line slices"],
         ["domain/tokens.py", "Domain", "Pinned tiktoken counter + budget arithmetic"],
@@ -475,6 +526,7 @@ story.append(section_table(
         ["domain/citations.py", "Domain", "Marker parsing, sentence coverage, truth table"],
         ["domain/abstention.py", "Domain", "Pre/post abstention policy + fixed answer"],
         ["providers/base.py", "Providers", "EmbeddingProvider / ChatProvider protocols"],
+        ["providers/local.py", "Providers", "Offline hashed embedder + extractive answerer"],
         ["providers/fake.py", "Providers", "Deterministic fakes with call counting"],
         ["providers/openai_compatible.py", "Providers", "httpx adapter for OpenAI/Azure/Ollama"],
         ["resilience/*", "Resilience", "classify, retry, deadline, breaker, rate limit"],
@@ -483,6 +535,8 @@ story.append(section_table(
         ["services/ingest.py", "Service", "Plan/diff/embed/upsert/prune, advisory lock"],
         ["services/query.py", "Service", "7-stage query orchestration"],
         ["api/routes_query.py", "API", "POST /v1/query"],
+        ["api/routes_health.py", "API", "Health, readiness, public stats"],
+        ["frontend/src/App.jsx", "Frontend", "Ask / Documents / About UI"],
         ["eval.py", "Evaluation", "Golden harness + attribution + report"],
         ["observability/metrics.py", "Observability", "Counter/gauge/histogram registry"],
         ["maintenance.py", "Ops", "Retention + idempotency expiry"],
@@ -491,8 +545,8 @@ story.append(section_table(
 ))
 story.append(PageBreak())
 
-# ================= 12. TESTING =================
-story.append(P("12. Testing Strategy", h1))
+# ================= 13. TESTING =================
+story.append(P("13. Testing Strategy", h1))
 story.append(section_table(
     ["Suite", "Marker", "Scope"],
     [
@@ -507,11 +561,12 @@ story.append(section_table(
 story.append(Spacer(1, 4))
 story.append(P("Integration tests skip with a clear message when no database URL is configured. Unit tests use fakes; "
                "only integration tests touch PostgreSQL. The idempotency test asserts <b>zero embedding calls</b> on an "
-               "unchanged corpus — the strongest idempotency proof.", body))
+               "unchanged corpus — the strongest idempotency proof. Offline provider tests cover determinism, vector "
+               "normalisation, extractive citation markers, and abstention on missing evidence.", body))
 story.append(PageBreak())
 
-# ================= 13. STUDY NOTES =================
-story.append(P("13. Study Notes: How to Learn From This Project", h1))
+# ================= 14. STUDY NOTES =================
+story.append(P("14. Study Notes: How to Learn From This Project", h1))
 story.append(bullets([
     "<b>Read the docs before the code.</b> Each phase references blueprint documents (ingestion.md, "
     "retrieval-and-answering.md, failure-handling.md, etc.) that define exact field names, status codes, and invariants.",
@@ -523,6 +578,8 @@ story.append(bullets([
     "heuristic) because a false negative (abstain) is preferable to a false positive (uncited claim).",
     "<b>Failure handling is first-class.</b> Degraded modes are labelled, not silent. The chaos matrix proves LLM-down, "
     "DB-down, and 429 paths without real sleeps.",
+    "<b>Offline by design.</b> Deterministic local providers make the demo reproducible and testable without a key; the "
+    "provider mode is visible in the API and the UI, and the profile key prevents vector mixing.",
     "<b>Evaluate before tuning.</b> The M4 recall baseline is recorded before any threshold is adjusted; the test split "
     "is never tuned on.",
     "<b>Hand-written = understandable.</b> No LangChain/LlamaIndex/ORM means every SQL statement and retry policy is "
