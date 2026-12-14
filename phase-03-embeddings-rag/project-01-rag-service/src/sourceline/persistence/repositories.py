@@ -87,6 +87,12 @@ class DocumentRepository:
             row = cursor.fetchone()
             return int(row[0]) if row else 0
 
+    def uploads(self) -> list[dict[str, Any]]:
+        """Every user-uploaded PDF, newest first."""
+        with pooled_connection(self._pool) as connection:
+            cursor = connection.execute(sql.DOCUMENTS_UPLOADS)
+            return [_row_to_dict(cursor, row) for row in cursor.fetchall()]
+
 
 # ---------------------------------------------------------------------------
 # Chunks

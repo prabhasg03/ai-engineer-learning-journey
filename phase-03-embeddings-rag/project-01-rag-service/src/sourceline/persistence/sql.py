@@ -76,6 +76,16 @@ DOCUMENT_DELETE = "DELETE FROM documents WHERE doc_id = %(doc_id)s"
 
 DOCUMENT_COUNT = "SELECT count(*) FROM documents"
 
+# Uploaded PDFs live under the reserved ``uploads/`` doc-id prefix, so the existing
+# ``path_prefix`` filter scopes queries to them without any dedicated SQL branch.
+DOCUMENTS_UPLOADS = """
+SELECT doc_id, title, doc_type, phase, topic, source_commit, content_hash,
+       byte_size, word_count, chunk_count, profile_key, indexed_at, metadata
+FROM documents
+WHERE starts_with(doc_id, 'uploads/')
+ORDER BY indexed_at DESC, doc_id
+"""
+
 # ---------------------------------------------------------------------------
 # Chunks
 # ---------------------------------------------------------------------------
@@ -323,6 +333,7 @@ __all__ = [
     "DOCUMENTS_BY_FILTER",
     "DOCUMENT_DELETE",
     "DOCUMENT_COUNT",
+    "DOCUMENTS_UPLOADS",
     "CHUNK_UPSERT",
     "CHUNKS_BY_DOC",
     "CHUNK_DELETE_DOC",

@@ -44,6 +44,20 @@ function shortDocId(docId) {
   return `.../${parts.slice(-2).join('/')}`
 }
 
+function formatBytes(value) {
+  if (typeof value !== 'number') return '-'
+  if (value < 1024) return `${value} B`
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
+  return `${(value / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function encodeDocPath(docId) {
+  return String(docId)
+    .split('/')
+    .map((part) => encodeURIComponent(part))
+    .join('/')
+}
+
 function ProviderBadge({ stats }) {
   const mode = stats?.providers?.mode
   const label =
@@ -282,12 +296,178 @@ function DocumentsPanel() {
   )
 }
 
+function UploadsPanel({
+  uploads,
+  loading,
+  loadError,
+  onRefresh,
+  onUploaded,
+  onAskDocument,
+  adminToken,
+  setAdminToken,
+}) {
+  const [file, setFile] = useState(null)
+  const [title, setTitle] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const formRef = useRef(null)
+
+  async function submit(event) {
+    event.preventDefault()
+    if (!file) {
+      setError('Choose a PDF first.')
+      return
+    }
+    const form = new FormData()
+    form.append('file', file)
+    if (title.trim()) form.append('title', title.trim())
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      const headers = adminToken ? { Authorization: `Bearer ${adminToken}` } : undefined
+      const data = await api('/v1/uploads', { method: 'POST', body: form, headers })
+      const doc = data?.document
+      const chunks = data?.ingest?.chunks_inserted ?? 0
+      setNotice(
+        `Indexed ${doc?.title || 'the PDF'} (${doc?.pages ?? '?'} pages, ${chunks} new chunks).`,
+      )
+      setFile(null)
+      setTitle('')
+      formRef.current?.reset()
+      await onUploaded?.(doc)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function remove(doc) {
+    if (!window.confirm(`Delete "${doc.title}" and its chunks?`)) return
+    setError('')
+    setNotice('')
+    try {
+      const headers = adminToken ? { Authorization: `Bearer ${adminToken}` } : undefined
+      await api(`/v1/uploads/${encodeDocPath(doc.doc_id)}`, { method: 'DELETE', headers })
+      setNotice(`Deleted ${doc.filename || doc.doc_id}.`)
+      await onUploaded?.(null, doc.doc_id)
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
+  return (
+    <div className="uploads-layout">
+      <section className="uploads-form-card">
+        <div className="panel-heading">
+          <h2>Upload a PDF</h2>
+          <span className="count-pill">PDF</span>
+        </div>
+        <p className="muted">
+          Text is extracted, chunked, and embedded into the same index as the corpus. The PDF
+          itself is never stored. Up to 15&nbsp;MB and 150 pages, selectable text only.
+        </p>
+        <form className="upload-form" ref={formRef} onSubmit={submit}>
+          <label className="dropzone">
+            <input
+              type="file"
+              accept="application/pdf,.pdf"
+              onChange={(event) => setFile(event.target.files?.[0] || null)}
+            />
+            <span className="dropzone-title">{file ? file.name : 'Choose a PDF file'}</span>
+            <span className="dropzone-meta">
+              {file ? formatBytes(file.size) : 'or drop it onto the picker'}
+            </span>
+          </label>
+          <label className="field">
+            <span>Title override (optional)</span>
+            <input
+              type="text"
+              maxLength={200}
+              placeholder="Defaults to the PDF metadata or filename"
+              value={title}
+              onChange={(event) => setTitle(event.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span>Admin token (hosted only)</span>
+            <input
+              type="password"
+              placeholder="Not needed for the local demo"
+              value={adminToken}
+              onChange={(event) => setAdminToken(event.target.value)}
+            />
+          </label>
+          <button type="submit" className="primary-button" disabled={busy}>
+            {busy ? 'Extracting and indexing...' : 'Upload and index'}
+          </button>
+        </form>
+        {error && <div className="banner banner-error">{error}</div>}
+        {notice && <div className="banner banner-success">{notice}</div>}
+      </section>
+
+      <section className="uploads-list-card">
+        <div className="panel-heading">
+          <h2>Uploaded documents</h2>
+          <span className="count-pill">{uploads.length}</span>
+          <button type="button" className="link-button" onClick={onRefresh}>
+            Refresh
+          </button>
+        </div>
+        {loading && <p className="muted">Loading uploads...</p>}
+        {loadError && <p className="error-text">{loadError}</p>}
+        {!loading && !uploads.length && (
+          <p className="muted">
+            No uploads yet. Any PDF you add here can be asked about on its own or together with
+            the corpus.
+          </p>
+        )}
+        <ul className="upload-list">
+          {uploads.map((doc) => (
+            <li key={doc.doc_id} className="upload-row">
+              <div className="upload-info">
+                <strong>{doc.title}</strong>
+                <span className="document-path">{doc.doc_id}</span>
+                <span className="document-meta">
+                  {doc.filename || 'upload.pdf'} &middot; {doc.pages ?? '?'} pages &middot;{' '}
+                  {doc.chunk_count} chunks &middot; {formatBytes(doc.byte_size)}
+                </span>
+              </div>
+              <div className="upload-actions">
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => onAskDocument(doc.doc_id)}
+                >
+                  Ask this PDF
+                </button>
+                <button type="button" className="danger-button" onClick={() => remove(doc)}>
+                  Delete
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      </section>
+    </div>
+  )
+}
+
 export default function App() {
   const [tab, setTab] = useState('ask')
   const [question, setQuestion] = useState(EXAMPLES[0])
   const [phase, setPhase] = useState('')
   const [topic, setTopic] = useState('')
   const [docType, setDocType] = useState('')
+  const [scope, setScope] = useState('')
+  const [uploads, setUploads] = useState([])
+  const [uploadsLoading, setUploadsLoading] = useState(false)
+  const [uploadsError, setUploadsError] = useState('')
+  const [adminToken, setAdminTokenState] = useState(
+    () => window.sessionStorage?.getItem('sourceline-admin-token') || '',
+  )
   const [debugOn, setDebugOn] = useState(false)
   const [result, setResult] = useState(null)
   const [loading, setLoading] = useState(false)
@@ -305,13 +485,40 @@ export default function App() {
       .catch((err) => setStatsError(err.message))
   }, [])
 
+  const loadUploads = useCallback(() => {
+    setUploadsLoading(true)
+    return api('/v1/uploads')
+      .then((data) => {
+        setUploads(data?.uploads || [])
+        setUploadsError('')
+      })
+      .catch((err) => setUploadsError(err.message))
+      .finally(() => setUploadsLoading(false))
+  }, [])
+
+  const setAdminToken = useCallback((value) => {
+    setAdminTokenState(value)
+    try {
+      if (value) window.sessionStorage?.setItem('sourceline-admin-token', value)
+      else window.sessionStorage?.removeItem('sourceline-admin-token')
+    } catch {
+      // sessionStorage can be unavailable; the in-memory token still works.
+    }
+  }, [])
+
   useEffect(() => {
     loadStats()
-  }, [loadStats])
+    loadUploads()
+  }, [loadStats, loadUploads])
 
   useEffect(() => {
     inputRef.current?.focus()
   }, [tab])
+
+  const scopedUpload = useMemo(
+    () => uploads.find((doc) => doc.doc_id === scope) || null,
+    [uploads, scope],
+  )
 
   async function ask(event) {
     event?.preventDefault()
@@ -324,9 +531,15 @@ export default function App() {
     setError('')
     try {
       const filters = {}
-      if (phase) filters.phase = Number(phase)
-      if (topic) filters.topic = Number(topic)
-      if (docType) filters.doc_type = docType
+      if (scope) {
+        // A scope always wins over the phase/topic/type filters: uploaded PDFs have no
+        // phase, so combining them would silently return nothing.
+        filters.path_prefix = scope
+      } else {
+        if (phase) filters.phase = Number(phase)
+        if (topic) filters.topic = Number(topic)
+        if (docType) filters.doc_type = docType
+      }
       const payload = { question: trimmed, debug: debugOn }
       if (Object.keys(filters).length) payload.filters = filters
       const data = await api('/v1/query', {
@@ -343,10 +556,23 @@ export default function App() {
     }
   }
 
+  async function handleUploadChanged(doc, deletedId) {
+    await loadUploads()
+    loadStats()
+    if (doc?.doc_id) {
+      setScope(doc.doc_id)
+      setTab('ask')
+      setResult(null)
+    } else if (deletedId && scope === deletedId) {
+      setScope('')
+    }
+  }
+
   function resetFilters() {
     setPhase('')
     setTopic('')
     setDocType('')
+    setScope('')
   }
 
   return (
@@ -384,6 +610,13 @@ export default function App() {
         </button>
         <button
           type="button"
+          className={tab === 'uploads' ? 'active' : ''}
+          onClick={() => setTab('uploads')}
+        >
+          Upload PDF
+        </button>
+        <button
+          type="button"
           className={tab === 'about' ? 'active' : ''}
           onClick={() => setTab('about')}
         >
@@ -405,7 +638,13 @@ export default function App() {
           <div className="ask-layout">
             <section className="ask-main">
               <form className="ask-form" onSubmit={ask}>
-                <label htmlFor="question">Ask the corpus</label>
+                <label htmlFor="question">
+                  {scopedUpload
+                    ? `Ask "${scopedUpload.title}"`
+                    : scope
+                      ? 'Ask across your uploads'
+                      : 'Ask the corpus'}
+                </label>
                 <div className="ask-row">
                   <textarea
                     id="question"
@@ -418,7 +657,11 @@ export default function App() {
                         ask(event)
                       }
                     }}
-                    placeholder="What do you want to know? Ctrl+Enter to ask."
+                    placeholder={
+                      scope
+                        ? 'What does this document say about...? Ctrl+Enter to ask.'
+                        : 'What do you want to know? Ctrl+Enter to ask.'
+                    }
                   />
                   <button type="submit" className="primary-button" disabled={loading}>
                     {loading ? 'Retrieving...' : 'Ask'}
@@ -441,6 +684,17 @@ export default function App() {
                   </button>
                 ))}
               </div>
+
+              {scope && (
+                <div className="scope-hint">
+                  <span>
+                    Scope: <strong>{scopedUpload ? scopedUpload.title : 'all uploaded PDFs'}</strong>
+                  </span>
+                  <button type="button" className="link-button" onClick={() => setScope('')}>
+                    Search the whole corpus instead
+                  </button>
+                </div>
+              )}
 
               {error && <div className="banner banner-error">{error}</div>}
 
@@ -512,6 +766,36 @@ export default function App() {
 
             <aside className="ask-sidebar">
               <section className="side-card">
+                <div className="panel-heading">
+                  <h3>Question scope</h3>
+                  {scope && (
+                    <button type="button" className="link-button" onClick={() => setScope('')}>
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <label className="field">
+                  <span>Search in</span>
+                  <select value={scope} onChange={(event) => setScope(event.target.value)}>
+                    <option value="">Entire corpus</option>
+                    <option value="uploads/">All uploaded PDFs</option>
+                    {uploads.map((doc) => (
+                      <option key={doc.doc_id} value={doc.doc_id}>
+                        {doc.title}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <p className="scope-note">
+                  {scope
+                    ? 'Answers are limited to the selected upload. Corpus filters are ignored while a PDF scope is active.'
+                    : uploads.length
+                      ? 'Upload a PDF on the Upload tab, then ask about it here.'
+                      : 'Scope an answer to a specific uploaded PDF by adding one first.'}
+                </p>
+              </section>
+
+              <section className="side-card">
                 <h3>Service</h3>
                 <dl className="stats-grid">
                   <div>
@@ -545,7 +829,11 @@ export default function App() {
                 </div>
                 <label className="field">
                   <span>Phase</span>
-                  <select value={phase} onChange={(event) => setPhase(event.target.value)}>
+                  <select
+                    value={phase}
+                    disabled={Boolean(scope)}
+                    onChange={(event) => setPhase(event.target.value)}
+                  >
                     <option value="">Any</option>
                     <option value="1">1 - LLM fundamentals</option>
                     <option value="2">2 - LLM APIs</option>
@@ -561,12 +849,17 @@ export default function App() {
                     max="64"
                     placeholder="Any"
                     value={topic}
+                    disabled={Boolean(scope)}
                     onChange={(event) => setTopic(event.target.value)}
                   />
                 </label>
                 <label className="field">
                   <span>Document type</span>
-                  <select value={docType} onChange={(event) => setDocType(event.target.value)}>
+                  <select
+                    value={docType}
+                    disabled={Boolean(scope)}
+                    onChange={(event) => setDocType(event.target.value)}
+                  >
                     <option value="">Any</option>
                     <option value="notes">Notes</option>
                     <option value="readme">README</option>
@@ -574,6 +867,7 @@ export default function App() {
                     <option value="other">Other</option>
                   </select>
                 </label>
+                {scope && <p className="scope-note">Filters are ignored while a PDF scope is active.</p>}
                 <label className="checkbox">
                   <input
                     type="checkbox"
@@ -588,6 +882,23 @@ export default function App() {
         )}
 
         {tab === 'documents' && <DocumentsPanel />}
+
+        {tab === 'uploads' && (
+          <UploadsPanel
+            uploads={uploads}
+            loading={uploadsLoading}
+            loadError={uploadsError}
+            onRefresh={loadUploads}
+            onUploaded={handleUploadChanged}
+            onAskDocument={(docId) => {
+              setScope(docId)
+              setTab('ask')
+              setResult(null)
+            }}
+            adminToken={adminToken}
+            setAdminToken={setAdminToken}
+          />
+        )}
 
         {tab === 'about' && (
           <section className="about">
@@ -639,6 +950,14 @@ export default function App() {
                 <p>
                   If retrieval finds nothing above the score floor, or citations do not cover the
                   answer, the response is a typed abstention with a reason.
+                </p>
+              </div>
+              <div className="side-card">
+                <h3>Bring your own PDF</h3>
+                <p>
+                  Upload a text-based PDF on the Upload tab. Its text is chunked and embedded into
+                  the same index, then questions can be scoped to that document. The raw file is
+                  never stored.
                 </p>
               </div>
             </div>

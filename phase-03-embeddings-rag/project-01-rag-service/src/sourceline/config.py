@@ -108,6 +108,10 @@ class Settings(BaseSettings):
     QUERY_CONCURRENCY_GLOBAL: int = 8
     ADMIN_RATE_LIMIT_PER_MIN: int = 10
     MAX_BODY_BYTES: int = 32768
+    # PDF upload limits. Uploads are extracted into the same encoded/indexed space as the
+    # corpus, so the limits bound parsing work and embedding cost, not disk storage.
+    MAX_UPLOAD_BYTES: int = 15 * 1024 * 1024
+    MAX_UPLOAD_PAGES: int = 150
     DAILY_BUDGET_USD: float = 0.0
     TRUST_PROXY: bool = False
     CORS_ORIGINS: str = ""
@@ -192,6 +196,10 @@ class Settings(BaseSettings):
             )
         if self.REQUEST_DEADLINE_SECONDS < 1:
             raise ValueError("SOURCELINE_REQUEST_DEADLINE_SECONDS must be positive.")
+        if self.MAX_UPLOAD_BYTES < 1024:
+            raise ValueError("SOURCELINE_MAX_UPLOAD_BYTES must be at least 1024.")
+        if not 1 <= self.MAX_UPLOAD_PAGES <= 1000:
+            raise ValueError("SOURCELINE_MAX_UPLOAD_PAGES must be between 1 and 1000.")
         return self
 
     @model_validator(mode="after")

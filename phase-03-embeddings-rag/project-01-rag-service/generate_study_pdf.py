@@ -501,8 +501,9 @@ story.append(P("<b>Profile safety.</b> <tt>PROFILE_KEY</tt> uses <tt>effective_e
 story.append(Spacer(1, 4))
 story.append(P("Frontend (React 18 + Vite):", body))
 story.append(bullets([
-    "<b>Three tabs.</b> Ask (question, filters, citations, abstention card, optional debug payload), Documents "
-    "(browse documents and their chunks), and How it works (the pipeline explained).",
+    "<b>Four tabs.</b> Ask (question, scope, filters, citations, abstention card, optional debug payload), "
+    "Documents (browse documents and their chunks), Upload PDF (upload, list, delete, ask this PDF), and "
+    "How it works (the pipeline explained).",
     "<b>Citations and refusal are first-class UI.</b> Markers are highlighted in the answer; each citation card shows "
     "title, path, heading, line range, score, excerpt, and a source link. A refusal shows the typed reason and the "
     "closest sources, clearly labelled as not evidence.",
@@ -511,6 +512,23 @@ story.append(bullets([
     "into the Python image.",
     "<b>Live service summary.</b> The UI reads the public <tt>GET /v1/stats</tt> endpoint for document/chunk counts, "
     "index status, and the active provider mode.",
+]))
+story.append(Spacer(1, 4))
+story.append(P("User PDF uploads (<tt>POST /v1/uploads</tt>):", body))
+story.append(bullets([
+    "<b>Extract, never store.</b> <tt>pypdf</tt> reads selectable text page by page; the service synthesises Markdown "
+    "(<tt># Title</tt>, <tt>## Page N</tt>) and discards the raw bytes. Scanned/image-only PDFs fail with a clear "
+    "422 instead of indexing empty pages — OCR is out of scope.",
+    "<b>Reuse the whole pipeline.</b> The synthetic Markdown becomes a normal <tt>Document</tt> with "
+    "<tt>doc_id=uploads/&lt;sha&gt;-&lt;slug&gt;.pdf</tt> and <tt>doc_type=other</tt>, then the existing chunker, "
+    "embedding cache, and upsert transaction run unchanged.",
+    "<b>Scope with an existing filter.</b> <tt>filters.path_prefix</tt> is <tt>uploads/</tt> for all uploads or the "
+    "exact doc id for one file. No new SQL filter or schema column is needed; the UI exposes the same choice as "
+    "Question scope.",
+    "<b>Guarded.</b> 15 MB, 150 pages, 1,000,000 extracted characters, minimum 80 characters of text. Upload and "
+    "delete are open in local/test and require the admin bearer token in hosted mode; listing is public.",
+    "<b>Idempotent and reversible.</b> Identical bytes hash to the same doc id and make zero embedding calls. Delete "
+    "removes the document row and its chunks via <tt>ON DELETE CASCADE</tt>, then refreshes index readiness.",
 ]))
 story.append(PageBreak())
 
@@ -522,6 +540,7 @@ story.append(section_table(
         ["config.py", "Foundation", "Validated settings + derived PROFILE_KEY, provider mode"],
         ["domain/corpus.py", "Domain", "Discovery, normalisation, hashing, manifest"],
         ["domain/chunking.py", "Domain", "Structural Markdown chunker, exact line slices"],
+        ["domain/pdf.py", "Domain", "PDF text extraction → synthetic Markdown Document"],
         ["domain/tokens.py", "Domain", "Pinned tiktoken counter + budget arithmetic"],
         ["domain/prompt.py", "Domain", "System prompt, sanitisation, evidence packing"],
         ["domain/citations.py", "Domain", "Marker parsing, sentence coverage, truth table"],
@@ -534,8 +553,10 @@ story.append(section_table(
         ["persistence/sql.py", "Persistence", "Named parameterised SQL constants"],
         ["persistence/repositories.py", "Persistence", "Documents/chunks/index-state/query-log repos"],
         ["services/ingest.py", "Service", "Plan/diff/embed/upsert/prune, advisory lock"],
+        ["services/uploads.py", "Service", "Upload validation, single-doc ingest, delete"],
         ["services/query.py", "Service", "7-stage query orchestration"],
         ["api/routes_query.py", "API", "POST /v1/query"],
+        ["api/routes_uploads.py", "API", "POST/GET/DELETE /v1/uploads"],
         ["api/routes_health.py", "API", "Health, readiness, public stats"],
         ["frontend/src/App.jsx", "Frontend", "Ask / Documents / About UI"],
         ["eval.py", "Evaluation", "Golden harness + attribution + report"],
@@ -563,7 +584,9 @@ story.append(Spacer(1, 4))
 story.append(P("Integration tests skip with a clear message when no database URL is configured. Unit tests use fakes; "
                "only integration tests touch PostgreSQL. The idempotency test asserts <b>zero embedding calls</b> on an "
                "unchanged corpus — the strongest idempotency proof. Offline provider tests cover determinism, vector "
-               "normalisation, extractive citation markers, and abstention on missing evidence.", body))
+               "normalisation, extractive citation markers, and abstention on missing evidence. PDF upload tests build "
+               "a tiny valid PDF in memory and cover extraction, title/metadata, content-addressed doc ids, size/page/"
+               "scanned-text rejection, profile mismatch, and the unchanged-upload zero-embedding path.", body))
 story.append(PageBreak())
 
 # ================= 14. STUDY NOTES =================

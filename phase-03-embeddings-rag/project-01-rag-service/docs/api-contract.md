@@ -25,6 +25,9 @@ semantics, examples, and limits; if the two disagree, the OpenAPI file wins and 
 | `GET` | `/v1/documents` | public | Paginated document list |
 | `GET` | `/v1/documents/{doc_key}` | public | Document metadata + chunk summaries |
 | `GET` | `/v1/citations/{chunk_id}` | public | Resolve a citation to its source text |
+| `POST` | `/v1/uploads` | open* / admin | Upload a PDF; extract, chunk, embed, index |
+| `GET` | `/v1/uploads` | public | List user-uploaded PDFs |
+| `DELETE` | `/v1/uploads/{doc_id}` | open* / admin | Delete an upload and its chunks |
 | `POST` | `/v1/admin/reindex` | admin | Plan/execute ingestion |
 | `GET` | `/v1/admin/runs/{run_id}` | admin | Ingest run status and stats |
 | `GET` | `/v1/admin/queries/{request_id}` | admin | Query log/diagnostic record |
@@ -33,6 +36,11 @@ semantics, examples, and limits; if the two disagree, the OpenAPI file wins and 
 \* Public by default for the portfolio demo, rate-limited per client IP. Setting
 `SOURCELINE_QUERY_API_KEY` requires `Authorization: Bearer <key>` for query and document endpoints.
 The hosted demo keeps the public mode and enforces a daily spend cap.
+
+\*\* Upload write access: open in `ENV=local` and `ENV=test`, so the offline demo works
+without a key. In `ENV=hosted`, `POST`/`DELETE /v1/uploads` require
+`Authorization: Bearer <SOURCELINE_ADMIN_TOKEN>`; listing stays public. Scanned PDFs are
+rejected (`422`) rather than OCR'd. The raw PDF is never persisted.
 
 `POST /v1/query/stream` is **reserved** for a later SSE implementation and returns `501
 not_implemented` in v1. It appears in OpenAPI only to reserve the path; no streaming semantics are
@@ -45,6 +53,7 @@ defined in v1.
 | Surface | Rule |
 |---|---|
 | Public query/documents | No auth by default; optional bearer API key via config |
+| Upload writes (`POST`/`DELETE /v1/uploads`) | Open in `local`/`test`; admin bearer token in `hosted` |
 | Admin (`/v1/admin/*`) | `Authorization: Bearer <SOURCELINE_ADMIN_TOKEN>`; constant-time compare |
 | Debug diagnostics | Admin auth by default; `SOURCELINE_PUBLIC_DEBUG=true` may allow `?debug=1` **only** in local/demo config. Hosted config must set it false. |
 | Metrics | Bound to the app but blocked at the reverse proxy in hosted deployments |
@@ -458,6 +467,82 @@ summaries (no full text):
 Returns the **stored** chunk text, which is what the model saw. A 404 means the chunk was pruned by
 a re-ingest; the UI falls back to the document and shows a "source changed" notice.
 
+### 6.4 Uploaded PDFs
+
+A user can add a text-based PDF and ask questions about it. Extraction turns each page into
+`## Page N` Markdown, which then goes through the same chunker and embedder as the corpus.
+Only extracted text and metadata are stored; the PDF bytes are discarded after the request.
+
+`POST /v1/uploads` is `multipart/form-data`:
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `file` | file | yes | `.pdf`, `%PDF-` magic, at most `SOURCELINE_MAX_UPLOAD_BYTES` (15 MB) |
+| `title` | string | no | Overrides PDF metadata/filename; 200 chars max |
+
+```json
+{
+  "document": {
+    "doc_id": "uploads/8f14e45fceea167a-my-report.pdf",
+    "title": "My report",
+    "doc_type": "other",
+    "chunk_count": 12,
+    "byte_size": 184320,
+    "indexed_at": "2026-12-14T09:30:00Z",
+    "filename": "my-report.pdf",
+    "pages": 6,
+    "extracted_chars": 18342,
+    "sha256": "8f14e45fceea167a..."
+  },
+  "ingest": {
+    "state": "new",
+    "chunks_inserted": 12,
+    "chunks_reused": 0,
+    "chunks_deleted": 0,
+    "embedding_calls": 1,
+    "embedding_tokens": 4021
+  },
+  "index": {"status": "ready", "document_count": 39, "chunk_count": 693}
+}
+```
+
+`ingest.state` is `new`, `changed`, or `unchanged`. Doc ids are content-addressed:
+`uploads/<sha256(raw)[:16]>-<title-slug>.pdf`. Re-uploading identical bytes is `unchanged`
+and makes **zero** embedding calls. `doc_type` is `other`; `phase`/`topic` are `null`;
+metadata carries `source=upload`, `filename`, `sha256`, `pages`, and `extracted_chars`.
+
+`GET /v1/uploads` returns the same document summaries, newest first:
+
+```json
+{"uploads": [{"doc_id": "uploads/8f14e45fceea167a-my-report.pdf", "title": "My report", "pages": 6, "chunk_count": 12, "filename": "my-report.pdf"}], "count": 1}
+```
+
+`DELETE /v1/uploads/{doc_id}` deletes the document; its chunks go with it via
+`ON DELETE CASCADE`. Only ids under `uploads/` are accepted, so the built corpus cannot be
+removed through this route.
+
+```json
+{"deleted": true, "doc_id": "uploads/8f14e45fceea167a-my-report.pdf"}
+```
+
+**Scoping questions.** Uploads reuse the existing query filter; no extra field is needed:
+
+```json
+{"question": "What does the report conclude?", "filters": {"path_prefix": "uploads/"}}
+```
+
+Use the exact `doc_id` as `path_prefix` to scope to one file. While a scope is active the UI
+ignores phase/topic/type filters, because uploaded rows have no phase or topic. The active
+embedding profile must match the stored index (`503 index_profile_mismatch`), and a reindex
+in progress returns `409 ingest_locked`.
+
+**Errors.** `413 payload_too_large` when the file exceeds the byte limit; `422
+validation_error` for non-PDFs, encrypted PDFs, more than `SOURCELINE_MAX_UPLOAD_PAGES`
+(150) pages, more than 1,000,000 extracted characters, or PDFs with under 80 characters of
+selectable text (scanned images need OCR, which is out of scope); `404 not_found` for
+deleting an unknown upload. In `hosted` mode a missing/invalid admin token returns
+`401 unauthorized`.
+
 ---
 
 ## 7. Admin reindex
@@ -630,13 +715,16 @@ Mapping rules:
 
 | Limit | Value | Enforced |
 |---|---:|---|
-| Request body | 32 KB | Middleware, 413 |
+| Request body (JSON) | 32 KB | Middleware, 413 (uploads use the size limit below) |
 | Question | 2,000 chars | Pydantic, 422 |
 | `top_k` | 20 | Pydantic, 422 |
 | `candidate_k` | 100 | Pydantic, 422 |
 | Query rate | 60/min/IP, burst 10 | Token bucket, 429 |
 | Concurrent queries | 5/IP, 8 global | Semaphore, 429/503 |
 | Admin rate | 10/min/IP | Token bucket, 429 |
+| Upload size | 15 MB (`SOURCELINE_MAX_UPLOAD_BYTES`) | Route check, 413 |
+| Upload pages | 150 (`SOURCELINE_MAX_UPLOAD_PAGES`) | pypdf page count, 422 |
+| Upload extracted text | 1,000,000 chars | Extraction guard, 422 |
 | Query deadline | 30 s | Deadline object, 504 |
 | Query embed | 6 s total | Retry policy + deadline |
 | Chat | 25 s total | Retry policy + deadline |
@@ -657,6 +745,7 @@ is non-retryable until the UTC day resets.
 | `POST /v1/query` | Read-only; safe but costs money | Retry on 429/503/504 with backoff; use the same `X-Request-ID` to correlate |
 | `GET` endpoints | Yes | Retry freely |
 | `POST /v1/admin/reindex` | Yes by `Idempotency-Key` | Retry the same key/body; reuse returns the original run |
+| `POST /v1/uploads` | Yes by content hash | Re-uploading identical bytes returns `unchanged` and costs zero embeddings |
 | Ingest CLI | Yes by design (content-addressed chunks) | Re-run; unchanged docs cost zero embeddings |
 
 Server-side retries are governed by [`failure-handling.md`](failure-handling.md), not by this

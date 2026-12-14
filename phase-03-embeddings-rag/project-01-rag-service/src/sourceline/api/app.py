@@ -23,6 +23,7 @@ from sourceline.api.routes_admin import router as admin_router
 from sourceline.api.routes_documents import router as documents_router
 from sourceline.api.routes_health import router as health_router
 from sourceline.api.routes_query import router as query_router
+from sourceline.api.routes_uploads import router as uploads_router
 from sourceline.config import Settings, get_settings
 from sourceline.observability.logging import configure_logging
 from sourceline.persistence.pool import close_pool, create_pool
@@ -76,7 +77,7 @@ def create_app(
             CORSMiddleware,
             allow_origins=list(settings.cors_origins),
             allow_credentials=False,
-            allow_methods=["GET", "POST"],
+            allow_methods=["GET", "POST", "DELETE"],
             allow_headers=[
                 "Authorization",
                 "Content-Type",
@@ -91,6 +92,7 @@ def create_app(
     app.include_router(health_router)
     app.include_router(query_router)
     app.include_router(documents_router)
+    app.include_router(uploads_router)
     app.include_router(admin_router)
 
     if STATIC_DIR.joinpath("index.html").is_file():

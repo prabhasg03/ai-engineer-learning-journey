@@ -44,6 +44,11 @@ a stretch goal, not part of v1.
 - **Ingests** the curriculum with a structural Markdown chunker, embeds batches, and upserts into
   pgvector **idempotently**: re-running on unchanged documents makes zero embedding calls; editing
   one section re-embeds only the affected chunks; deleting a section prunes its rows.
+- **Accepts uploaded PDFs** through `POST /v1/uploads`: extractable text is turned into Markdown,
+  chunked, and embedded into the same index under the reserved `uploads/` doc-id prefix. The raw
+  file is never stored, and scanned/image-only PDFs are rejected with a clear `422` instead of being
+  OCR'd. Questions can then be scoped to one upload or to all uploads with the existing
+  `filters.path_prefix` (`uploads/<id>.pdf` or `uploads/`).
 - **Answers** `POST /v1/query` with prose plus structured citations:
 
   ```json
@@ -197,6 +202,31 @@ npm install
 npm run build     # emits ../static
 npm run dev       # http://127.0.0.1:5173, proxies /v1 to :8000
 ```
+
+### Upload a PDF and ask about it
+
+Open the **Upload PDF** tab, choose a text-based PDF (up to 15 MB / 150 pages), and
+upload. Extraction, chunking, and embedding happen in one request; the UI then scopes
+the Ask tab to that document. The same flow from the command line:
+
+```bash
+# Upload (the local demo needs no token; hosted mode requires the admin bearer token)
+curl -s -X POST http://127.0.0.1:8000/v1/uploads \
+  -F "file=@my-report.pdf" -F "title=My report"
+
+# Scope a question to that upload (replace the doc_id returned above)
+curl -s http://127.0.0.1:8000/v1/query \
+  -H "Content-Type: application/json" \
+  -d '{"question":"What does the report conclude?","filters":{"path_prefix":"uploads/"}}'
+
+# List and delete uploads
+curl -s http://127.0.0.1:8000/v1/uploads
+curl -s -X DELETE http://127.0.0.1:8000/v1/uploads/uploads/<id>-my-report.pdf
+```
+
+Uploads add rows under `documents`/`chunks` only; the corpus itself is untouched.
+Re-uploading byte-identical content is a no-op for embeddings. Limits are
+`SOURCELINE_MAX_UPLOAD_BYTES` and `SOURCELINE_MAX_UPLOAD_PAGES`.
 
 ### Docker image
 

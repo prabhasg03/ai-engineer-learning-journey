@@ -26,7 +26,7 @@ from sourceline.domain.chunking import ChunkingConfig, build_embedding_text, chu
 from sourceline.domain.corpus import Manifest, build_manifest, discover_documents
 from sourceline.domain.models import Chunk, Document
 from sourceline.domain.tokens import count_tokens
-from sourceline.errors import PersistenceError
+from sourceline.errors import PersistenceError, ValidationError
 from sourceline.persistence import sql
 from sourceline.persistence.pool import create_pool, pooled_connection
 from sourceline.persistence.repositories import (
@@ -358,6 +358,101 @@ class IngestService:
             call,
             policy=RetryPolicy(max_attempts=5, base_seconds=0.4, cap_seconds=3.0),
         )
+
+    # ------------------------------------------------------------------
+    # Single-document ingestion (user uploads)
+    # ------------------------------------------------------------------
+    def index_state(self) -> dict[str, Any] | None:
+        """The single index-state row, if the index has ever been built."""
+        return self._index_repo.row()
+
+    def ingest_document(self, document: Document) -> DocPlan:
+        """Index one already-built :class:`Document` (an uploaded PDF).
+
+        Reuses the corpus pipeline, so an identical re-upload makes zero embedding
+        calls. The caller is responsible for writing the index-state row afterwards
+        via :meth:`refresh_index_state`.
+        """
+        existing = self._doc_repo.by_id(document.doc_id)
+        if existing is None:
+            plan = DocPlan(
+                doc_id=document.doc_id,
+                state="new",
+                document=document,
+                reason="uploaded document",
+            )
+        elif str(existing["content_hash"]) != document.content_hash:
+            plan = DocPlan(
+                doc_id=document.doc_id,
+                state="changed",
+                document=document,
+                reason="uploaded content changed",
+            )
+        elif str(existing["profile_key"]) != self.settings.PROFILE_KEY:
+            plan = DocPlan(
+                doc_id=document.doc_id,
+                state="changed",
+                document=document,
+                reason="embedding profile changed",
+            )
+        else:
+            plan = DocPlan(
+                doc_id=document.doc_id,
+                state="unchanged",
+                document=document,
+                reason="hash and profile match",
+            )
+            plan.chunks_reused = int(existing.get("chunk_count") or 0)
+            return plan
+        return self._execute_document(plan)
+
+    def delete_uploaded_document(self, doc_id: str) -> bool:
+        """Delete an uploaded document and its chunks (FK cascade).
+
+        Only ``uploads/`` ids are accepted so the built corpus can never be removed
+        through the upload API.
+        """
+        if not doc_id.startswith("uploads/"):
+            raise ValidationError(
+                "Only uploaded documents can be deleted.", details={"doc_id": doc_id}
+            )
+        if self._doc_repo.by_id(doc_id) is None:
+            return False
+        # Chunks reference documents with ON DELETE CASCADE.
+        self._doc_repo.delete(doc_id)
+        return True
+
+    def refresh_index_state(
+        self, *, source_commit: str | None = None
+    ) -> dict[str, Any] | None:
+        """Recompute document/chunk counts and readiness after an upload mutation."""
+        existing = self._index_repo.row()
+        if (
+            existing is not None
+            and str(existing.get("profile_key")) != self.settings.PROFILE_KEY
+        ):
+            # Never relabel an index built with another embedding profile.
+            return existing
+        doc_count = self._doc_repo.count()
+        chunk_count = self._chunk_repo.count()
+        ready = doc_count > 0 and chunk_count > 0
+        previous_commit = (
+            str(existing["source_commit"])
+            if existing and existing.get("source_commit")
+            else None
+        )
+        self._index_repo.upsert(
+            profile_key=self.settings.PROFILE_KEY,
+            embedding_model=self.settings.effective_embedding_model,
+            embedding_dimensions=self.settings.EMBEDDING_DIMENSIONS,
+            chunker_version=self.settings.CHUNKER_VERSION,
+            status="ready" if ready else "failed",
+            built_at=_now() if ready else None,
+            source_commit=source_commit or previous_commit or "upload",
+            document_count=doc_count,
+            chunk_count=chunk_count,
+        )
+        return self._index_repo.row()
 
     # ------------------------------------------------------------------
     # Full run
