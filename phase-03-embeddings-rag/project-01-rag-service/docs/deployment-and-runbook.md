@@ -32,7 +32,7 @@ with a readable error rather than a traceback.
 | Variable | Default | Notes |
 |---|---|---|
 | `SOURCELINE_ENV` | `local` | `local`, `test`, `hosted`; affects safety checks |
-| `SOURCELINE_DATABASE_URL` | `postgresql://sourceline:sourceline@127.0.0.1:5432/sourceline` | Compose overrides host to `db` |
+| `SOURCELINE_DATABASE_URL` | `postgresql://sourceline:sourceline@127.0.0.1:55432/sourceline` | Compose overrides host to `db:5432` |
 | `SOURCELINE_ADMIN_TOKEN` | empty | Required for admin/debug; generate with `python -c "import secrets; print(secrets.token_urlsafe(32))"` |
 | `SOURCELINE_QUERY_API_KEY` | empty | Optional public-query bearer key |
 | `SOURCELINE_PUBLIC_DEBUG` | `false` | Must be false when `ENV=hosted` |
@@ -166,7 +166,7 @@ services:
       timeout: 3s
       retries: 20
     ports:
-      - "127.0.0.1:5432:5432"   # local only; remove in hosted
+      - "127.0.0.1:55432:5432"   # local only; 55432 avoids a host Postgres on 5432
 
   api:
     build: .
@@ -209,20 +209,27 @@ read-only; ingestion writes only to Postgres.
 
 ## 4. Local Python quickstart (development)
 
+The one-command Windows path is `run_local.bat` (see the README). The manual equivalent:
+
 ```powershell
 cd phase-03-embeddings-rag/project-01-rag-service
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 python -m pip install -e ".[dev]"
 
-$env:SOURCELINE_DATABASE_URL="postgresql://sourceline:sourceline@127.0.0.1:5432/sourceline"
+# Offline demo: deterministic local providers, no API key.
+$env:SOURCELINE_PROVIDER_MODE="local"
+$env:SOURCELINE_DATABASE_URL="postgresql://sourceline:sourceline@127.0.0.1:55432/sourceline"
 $env:SOURCELINE_CORPUS_ROOT="..\.."
-$env:SOURCELINE_OPENAI_API_KEY="..."
 $env:SOURCELINE_ADMIN_TOKEN="..."
+
+# Optional: use a real OpenAI-compatible model instead.
+# $env:SOURCELINE_PROVIDER_MODE="openai"
+# $env:SOURCELINE_OPENAI_API_KEY="..."
 
 python -m sourceline.migrate
 python -m sourceline.ingest --root ..\..
-uvicorn sourceline.main:app --reload
+python -m uvicorn sourceline.main:app --host 127.0.0.1 --port 8000
 ```
 
 On macOS/Linux, use `source .venv/bin/activate` and POSIX paths. Start Postgres via Docker

@@ -2,11 +2,10 @@
 
 **A RAG service over a real document set: grounded answers with line-level citations.**
 
-> **Status: design blueprint + empty scaffold.** The specification is complete, and the target
-> folders plus every Python module listed in `project_folder_hierarchy.md` exist as zero-byte
-> placeholders. No application logic, configs, SQL, static assets, or Docker files are implemented
-> yet. The finished README (the one a hiring manager reads) must replace the status banner and the
-> "target quickstart" section with recorded output.
+> **Status: implemented and runnable locally.** The backend, React UI, database migrations, and
+> offline demo providers are in place. On the bundled corpus the service ingests **38 documents /
+> 681 chunks**, answers with cited evidence, and abstains when the corpus does not support the
+> question. `run_local.bat` starts the whole stack with one double-click and no API key.
 
 Sourceline answers questions about the 28-topic AI-engineering curriculum in this repository.
 It ingests the actual Markdown notes, chunks and embeds them into PostgreSQL + pgvector, retrieves
@@ -142,23 +141,43 @@ Full component, sequence, data-model, and circuit-breaker diagrams live in
 
 ---
 
-## Target quickstart (the finished README contract)
+## Run it locally
 
-These are the commands the completed project **must** support on a fresh machine. They are written
-now so the implementation is built against a concrete run experience, not retrofitted.
+The demo runs **without an API key**. It uses deterministic local providers
+(`src/sourceline/providers/local.py`): a signed hashing embedder and an extractive,
+evidence-only answerer. Answers are grounded by construction and reproducible offline.
+To use a real model, set `SOURCELINE_PROVIDER_MODE=openai` and provide
+`SOURCELINE_OPENAI_API_KEY` (any OpenAI-compatible endpoint works).
 
-### Docker path (recommended for reviewers)
+### Windows: one command
+
+Double-click **`run_local.bat`**. It checks Docker and Python packages, starts
+PostgreSQL 16 + pgvector via Docker Compose, waits for readiness, applies migrations,
+builds the React UI into `static/`, runs idempotent ingestion, then starts the API and
+opens <http://127.0.0.1:8000/>.
+
+The Compose database publishes host port **55432** (not 5432) so it does not collide
+with a PostgreSQL already installed on the machine. `.env.example` and `.env` use the
+same port; change both together if needed.
+
+| Script | Purpose |
+|---|---|
+| `run_local.bat` | Build the frontend and serve the production bundle (single command) |
+| `dev_local.bat` | API with `--reload` plus the Vite dev server on `:5173`, proxying `/v1` |
+| `stop_local.bat` | Stop the app windows and the database container (the volume is kept) |
+
+### Manual path (any OS)
 
 ```bash
-git clone <repo-url> && cd <repo>/phase-03-embeddings-rag/project-01-rag-service
-cp .env.example .env          # add SOURCELINE_OPENAI_API_KEY + SOURCELINE_ADMIN_TOKEN (or use Ollama)
 docker compose up -d db
-docker compose run --rm api python -m sourceline.migrate
-docker compose run --rm api python -m sourceline.ingest --root /corpus
-docker compose up api
+cp .env.example .env            # keep SOURCELINE_PROVIDER_MODE=local for the offline demo
+python -m pip install -e ".[dev]"
+python -m sourceline.migrate
+python -m sourceline.ingest --root ../..
+python -m uvicorn sourceline.main:app --host 127.0.0.1 --port 8000
 ```
 
-Open <http://127.0.0.1:8000/> for the demo UI, <http://127.0.0.1:8000/docs> for Swagger, and:
+Open <http://127.0.0.1:8000/> for the UI, <http://127.0.0.1:8000/docs> for Swagger, and:
 
 ```bash
 curl -s http://127.0.0.1:8000/v1/query \
@@ -166,21 +185,23 @@ curl -s http://127.0.0.1:8000/v1/query \
   -d '{"question":"How does HNSW trade recall for speed?","top_k":6}'
 ```
 
-### Local Python path
+### Frontend
 
-```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-python -m pip install -e ".[dev]"
-$env:SOURCELINE_DATABASE_URL="postgresql://sourceline:sourceline@localhost:5432/sourceline"
-python -m sourceline.migrate
-python -m sourceline.ingest --root ..\..\
-uvicorn sourceline.main:app --reload
+`frontend/` is React 18 + Vite. A production build writes to `static/`, which FastAPI
+mounts at `/` on the same origin. For hot reload, use `dev_local.bat`; the Vite dev
+server proxies `/v1` to the API on port 8000.
+
+```bash
+cd frontend
+npm install
+npm run build     # emits ../static
+npm run dev       # http://127.0.0.1:5173, proxies /v1 to :8000
 ```
 
-The finished README must add: a 20-second GIF, a table of measured evaluation numbers, the
-architecture image, the failure-mode demo, limitations, and a "what I would do next" section.
-See [`docs/demo-script.md`](docs/demo-script.md) for the recording plan.
+### Docker image
+
+The `Dockerfile` builds the frontend in a Node stage, then copies the static bundle into
+the Python image, so `docker compose up --build api` serves the UI and the API together.
 
 ---
 

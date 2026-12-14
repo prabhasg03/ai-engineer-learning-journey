@@ -30,7 +30,7 @@ docker compose run --rm api python -m sourceline.migrate
 ```bash
 python -m sourceline.migrate
 python -m sourceline.migrate --dry-run
-python -m sourceline.migrate --database-url postgresql://sourceline:sourceline@127.0.0.1:5432/sourceline
+python -m sourceline.migrate --database-url postgresql://sourceline:sourceline@127.0.0.1:55432/sourceline
 ```
 
 The command prints a JSON report:
