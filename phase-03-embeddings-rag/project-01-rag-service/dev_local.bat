@@ -8,6 +8,11 @@ echo  Sourceline - development mode (hot reload)
 echo ============================================================
 echo.
 
+if not exist ".env" (
+  copy /y ".env.example" ".env" >nul
+  echo Created .env from .env.example.
+)
+
 docker info >nul 2>&1
 if errorlevel 1 (
   echo Docker Desktop is not running. Start it and retry.

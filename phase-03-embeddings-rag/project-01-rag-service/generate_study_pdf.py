@@ -489,7 +489,8 @@ story.append(Spacer(1, 5))
 story.append(P("<b>Local embedder.</b> <tt>providers/local.py</tt> normalises text, drops stopwords, stems simple plurals, "
                "and hashes each term into a fixed 1536-dimension signed vector (L2-normalised). The same text always "
                "maps to the same vector, so ingestion is reproducible and the demo needs no network. Cosine scores are "
-               "smaller than a trained model's, which is why the local profile sets a lower <tt>SCORE_FLOOR</tt>.", body))
+               "smaller than a trained model's, so the service automatically applies a lower score floor "
+               "(<tt>0.04/0.01</tt>) when the local providers are active; an explicit <tt>SCORE_FLOOR</tt> still wins.", body))
 story.append(P("<b>Local answerer.</b> It parses the numbered <tt>&lt;evidence&gt;</tt> blocks, scores sentences against the "
                "question terms, and emits an extractive answer where every sentence ends with the marker of the block it "
                "came from. It abstains when nothing clears the overlap threshold. Because the answer is copied from "

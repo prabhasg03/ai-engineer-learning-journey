@@ -181,9 +181,9 @@ class QueryService:
         # calibrated floor before dedupe so a low-quality candidate never reaches the
         # prompt. Lexical scores live on a different scale and use their own floor.
         floor = (
-            self.settings.LEXICAL_SCORE_FLOOR
+            self.settings.effective_lexical_score_floor
             if degraded and degraded.get("mode") == "lexical"
-            else self.settings.SCORE_FLOOR
+            else self.settings.effective_score_floor
         )
         above_floor: list[RetrievedChunk] = []
         dropped: list[dict[str, Any]] = []

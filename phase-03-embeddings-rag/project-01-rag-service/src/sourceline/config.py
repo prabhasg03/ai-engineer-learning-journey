@@ -22,6 +22,14 @@ DEFAULT_CHUNK_OVERLAP_CHARS = 150
 DEFAULT_CHUNK_MAX_CHARS = 1800
 DEFAULT_EMBEDDING_DIMENSIONS = 1536
 
+# Calibrated defaults. Real embeddings use the 0.20 floor. The deterministic local demo
+# embedder produces hashed bag-of-words cosine scores that are far smaller, so it uses a
+# lower floor; both are applied only when the operator leaves SCORE_FLOOR unset.
+DEFAULT_SCORE_FLOOR = 0.20
+DEFAULT_LEXICAL_SCORE_FLOOR = 0.05
+LOCAL_SCORE_FLOOR = 0.04
+LOCAL_LEXICAL_SCORE_FLOOR = 0.01
+
 # Fixed prompt-overhead allocations. They are not operator-tunable: only the total context budget and
 # the answer reserve are configuration. Keeping these constants out of the environment prevents a
 # deployment from accidentally making the evidence budget negative.
@@ -72,9 +80,11 @@ class Settings(BaseSettings):
     TOP_K: int = 8
     CANDIDATE_K: int = 40
     EF_SEARCH: int = 80
-    SCORE_FLOOR: float = 0.20
+    # None means "use the provider-aware default" (0.20 for real embeddings, 0.04 for the
+    # deterministic local demo embedder). An explicit value always wins.
+    SCORE_FLOOR: float | None = None
     LEXICAL_FALLBACK: bool = True
-    LEXICAL_SCORE_FLOOR: float = 0.05
+    LEXICAL_SCORE_FLOOR: float | None = None
     CONTEXT_BUDGET_TOKENS: int = 6000
     ANSWER_RESERVE_TOKENS: int = 700
     MAX_WORDS: int = 200
@@ -147,9 +157,12 @@ class Settings(BaseSettings):
             raise ValueError("SOURCELINE_CANDIDATE_K must be >= TOP_K and <= 100.")
         if self.EF_SEARCH < 1:
             raise ValueError("SOURCELINE_EF_SEARCH must be >= 1.")
-        if not 0.0 <= self.SCORE_FLOOR <= 1.0:
+        if self.SCORE_FLOOR is not None and not 0.0 <= self.SCORE_FLOOR <= 1.0:
             raise ValueError("SOURCELINE_SCORE_FLOOR must be between 0 and 1.")
-        if not 0.0 <= self.LEXICAL_SCORE_FLOOR <= 1.0:
+        if (
+            self.LEXICAL_SCORE_FLOOR is not None
+            and not 0.0 <= self.LEXICAL_SCORE_FLOOR <= 1.0
+        ):
             raise ValueError("SOURCELINE_LEXICAL_SCORE_FLOOR must be between 0 and 1.")
         if not 40 <= self.MAX_WORDS <= 400:
             raise ValueError("SOURCELINE_MAX_WORDS must be between 40 and 400.")
@@ -264,6 +277,27 @@ class Settings(BaseSettings):
         if self.is_test:
             return "fake"
         return "local" if self.use_local_providers else "openai-compatible"
+
+    @property
+    def effective_score_floor(self) -> float:
+        """Score floor used by retrieval.
+
+        An explicit SCORE_FLOOR always wins. Otherwise the local hashed embedder uses a
+        lower demo floor; real embeddings use the calibrated 0.20 floor.
+        """
+        if self.SCORE_FLOOR is not None:
+            return self.SCORE_FLOOR
+        return LOCAL_SCORE_FLOOR if self.use_local_providers else DEFAULT_SCORE_FLOOR
+
+    @property
+    def effective_lexical_score_floor(self) -> float:
+        if self.LEXICAL_SCORE_FLOOR is not None:
+            return self.LEXICAL_SCORE_FLOOR
+        return (
+            LOCAL_LEXICAL_SCORE_FLOOR
+            if self.use_local_providers
+            else DEFAULT_LEXICAL_SCORE_FLOOR
+        )
 
     # Backwards-compatible aliases for the first config draft. New code should use the documented
     # names above.

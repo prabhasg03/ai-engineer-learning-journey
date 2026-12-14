@@ -121,3 +121,25 @@ def test_hosted_mode_rejects_local_providers():
             PROVIDER_MODE="local",
             DAILY_BUDGET_USD=5,
         )
+
+
+def test_local_mode_uses_lower_default_score_floor():
+    settings = make_settings(PROVIDER_MODE="local")
+    assert settings.effective_score_floor == 0.04
+    assert settings.effective_lexical_score_floor == 0.01
+
+
+def test_openai_mode_keeps_calibrated_score_floor():
+    settings = make_settings(PROVIDER_MODE="openai", OPENAI_API_KEY="sk-test")
+    assert settings.effective_score_floor == 0.20
+    assert settings.effective_lexical_score_floor == 0.05
+
+
+def test_explicit_local_score_floor_is_respected():
+    settings = make_settings(
+        PROVIDER_MODE="local",
+        SCORE_FLOOR=0.12,
+        LEXICAL_SCORE_FLOOR=0.03,
+    )
+    assert settings.effective_score_floor == 0.12
+    assert settings.effective_lexical_score_floor == 0.03

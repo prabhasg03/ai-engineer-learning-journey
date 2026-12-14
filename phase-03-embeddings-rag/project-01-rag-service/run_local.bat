@@ -8,6 +8,12 @@ echo  Sourceline - local one-command demo
 echo ============================================================
 echo.
 
+echo Preparing .env...
+if not exist ".env" (
+  copy /y ".env.example" ".env" >nul
+  echo Created .env from .env.example. The offline demo needs no API key.
+)
+
 echo [1/7] Checking Docker...
 docker info >nul 2>&1
 if errorlevel 1 (
