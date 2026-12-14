@@ -25,6 +25,11 @@ evals/reports/
 reports/
 *.log
 
+# Frontend build output (rebuild with `npm run build` or run_local.bat)
+frontend/node_modules/
+static/assets/
+static/index.html
+
 # Editors and OS
 .vscode/
 .idea/

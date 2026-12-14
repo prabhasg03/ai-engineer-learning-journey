@@ -13,3 +13,5 @@ docs
 evals
 corpus/snapshot
 .github
+frontend/node_modules
+static

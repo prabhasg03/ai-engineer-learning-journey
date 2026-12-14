@@ -1,5 +1,14 @@
 # syntax=docker/dockerfile:1.7
 
+FROM node:20-alpine AS frontend
+
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build -- --outDir /out --emptyOutDir
+
+
 FROM python:3.12-slim AS builder
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -25,7 +34,7 @@ COPY --from=builder /install /usr/local
 COPY src ./src
 COPY db ./db
 COPY corpus ./corpus
-COPY static ./static
+COPY --from=frontend /out ./static
 
 USER sourceline
 EXPOSE 8000
