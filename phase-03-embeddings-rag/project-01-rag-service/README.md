@@ -203,6 +203,13 @@ buttons: clicking one scrolls to and highlights its card. The Documents tab prev
 exact indexed text of each chunk, which makes extraction and chunking inspectable without
 opening the database.
 
+The suggested-question chips follow the active scope. Searching the whole corpus shows
+questions about the curriculum; scoping to `uploads/` shows upload-oriented questions; scoping
+to one PDF reads that document's section headings and names them in the chips (for example,
+*What does this document say about Technical Skills?*), falling back to generic document
+questions when the headings are only page markers. Clicking a chip fills the question box and
+focuses it; it does not fire a request.
+
 ```bash
 cd frontend
 npm install

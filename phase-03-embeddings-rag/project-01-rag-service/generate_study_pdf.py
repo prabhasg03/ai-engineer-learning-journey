@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Generate a comprehensive PDF study guide for the Sourceline RAG project."""
 
-from reportlab.lib.pagesizes import letter
-from reportlab.lib.units import inch
 from reportlab.lib import colors
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.enums import TA_LEFT, TA_CENTER
+from reportlab.lib.pagesizes import letter
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import inch
 from reportlab.platypus import (
-    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak,
-    ListFlowable, ListItem, HRFlowable,
+    HRFlowable,
+    ListFlowable,
+    ListItem,
+    PageBreak,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
 )
 
 PAGE_W, PAGE_H = letter
@@ -308,8 +314,8 @@ story.append(section_table(
     ["Stage", "What it does", "Failure mode"],
     [
         ["1. Validate", "NFKC normalize, collapse whitespace, length 3–2000 chars, allow-list filters", "422 validation_error"],
-        ["2. Embed query", "Same model/dims as ingest; resilience layer (retry/breaker/deadline)", "503 upstream_unavailable or lexical fallback"],
-        ["3. Retrieve", "HNSW cosine search with SQL filters; candidate_k=40 over-fetches", "Empty index → 503 index_not_ready"],
+        ["2. Embed query", "Same model/dims as ingest; overview questions add summary/profile/overview terms; one thesaurus re-embed if the first pass misses the floor", "503 upstream_unavailable or lexical fallback"],
+        ["3. Retrieve", "HNSW cosine search with SQL filters; candidate_k=40 over-fetches; a scoped summary also fetches the document's opening chunks by position", "Empty index → 503 index_not_ready"],
         ["4. Dedupe/order/budget", "Exact + Jaccard-0.90 dedupe; sandwich ordering; token budget ≤ 6,000", "No block fits → abstain no_relevant_evidence"],
         ["5. Generate", "Structured JSON output; temperature=0; max 500 output tokens; one repair attempt", "Invalid after repair → abstain"],
         ["6. Validate citations", "Markers in 1..n; every factual sentence cited; coverage must be 1.0", "Invalid → repair → abstain"],
@@ -332,8 +338,9 @@ story.append(section_table(
 story.append(Spacer(1, 4))
 story.append(P("Fallbacks (labelled in response):", body))
 story.append(bullets([
-    "<b>Extractive</b> (LLM unavailable): top-3 assembled chunks, sentence selection by query overlap, markers appended; <tt>degraded={mode:extractive}</tt>.",
+    "<b>Extractive</b> (LLM unavailable): sentence selection by query overlap, heading/block facets, and thesaurus expansion; summary questions take one substantial line per leading chunk; company/experience questions may answer from the \"Professional Experience\" heading with a dated-entry bonus; markers appended; <tt>degraded={mode:extractive}</tt>.",
     "<b>Lexical</b> (embedding unavailable): FTS <tt>ts_rank_cd</tt> fallback with separate floor; <tt>degraded={mode:lexical}</tt>.",
+    "<b>Expanded query</b> (dense miss): when no chunk clears the score floor, retry once with the thesaurus terms before abstaining; the retry must clear the same floor.",
 ]))
 story.append(PageBreak())
 
@@ -498,6 +505,14 @@ story.append(P("<b>Local answerer.</b> It parses the numbered <tt>&lt;evidence&g
                "does not trail off into unrelated projects. It abstains when nothing clears the overlap threshold. "
                "Because the answer is copied from evidence, it is grounded by construction — the same citation validator "
                "still runs.", body))
+story.append(P("<b>Overview and history questions.</b> A summary names no token that appears verbatim, so keyword "
+               "overlap cannot choose its evidence. Summary intent instead ranks blocks structurally (a "
+               "Summary/Profile/About heading first, then retrieval order) and takes the most substantial line from "
+               "each leading chunk — one line per chunk, so the overview is not three quotes from one row. Questions "
+               "about companies, roles, or tenure accept the <tt>Professional Experience</tt> section as a structural "
+               "match even without a sentence-level keyword, and dated entry lines get a bonus, so \"which companies "
+               "and when\" returns the dated rows instead of abstaining. Both paths run before the overlap score and "
+               "still end in the citation validator.", body))
 story.append(P("<b>Profile safety.</b> <tt>PROFILE_KEY</tt> uses <tt>effective_embedding_model</tt> (e.g. "
                "<tt>local-hash-v1</tt>), so local vectors can never be silently mixed with OpenAI vectors. Switching "
                "providers is therefore detected as a profile change and requires a full reindex.", body))
@@ -519,6 +534,11 @@ story.append(bullets([
     "into the Python image.",
     "<b>Live service summary.</b> The UI reads the public <tt>GET /v1/stats</tt> endpoint for document/chunk counts, "
     "index status, and the active provider mode.",
+    "<b>Suggestions follow the scope.</b> The chips under the question box change with the active question scope: "
+    "curriculum questions for the whole corpus, upload-oriented questions for <tt>uploads/</tt>, and for one PDF "
+    "the document's section headings (from <tt>GET /v1/documents/{doc_key}</tt>) become chips such as "
+    "<i>What does this document say about Technical Skills?</i>, with a generic fallback when headings are only "
+    "page markers. Clicking a chip fills and focuses the question box.",
 ]))
 story.append(Spacer(1, 4))
 story.append(P("User PDF uploads (<tt>POST /v1/uploads</tt>):", body))
@@ -595,7 +615,8 @@ story.append(Spacer(1, 4))
 story.append(P("Integration tests skip with a clear message when no database URL is configured. Unit tests use fakes; "
                "only integration tests touch PostgreSQL. The idempotency test asserts <b>zero embedding calls</b> on an "
                "unchanged corpus — the strongest idempotency proof. Offline provider tests cover determinism, vector "
-               "normalisation, extractive citation markers, and abstention on missing evidence. PDF upload tests build "
+               "normalisation, extractive citation markers, summary breadth selection, thesaurus query expansion, "
+               "and abstention on missing evidence. PDF upload tests build "
                "a tiny valid PDF in memory and cover extraction, title/metadata, content-addressed doc ids, size/page/"
                "scanned-text rejection, profile mismatch, and the unchanged-upload zero-embedding path.", body))
 story.append(PageBreak())

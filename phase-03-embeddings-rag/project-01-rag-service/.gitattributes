@@ -1,0 +1,3 @@
+# A PDF's cross-reference offsets are byte-based; never let Git rewrite its
+# line endings or treat it as a text diff.
+*.pdf -text

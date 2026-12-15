@@ -39,6 +39,16 @@ those add a model call and a new failure mode without evaluation evidence. They 
 - Reject a zero-norm or wrong-dimension vector. A bad query vector must not reach SQL.
 - If the embedding breaker is open and lexical fallback is enabled, switch to §7.2; otherwise return
   `503 upstream_unavailable` with `Retry-After`.
+- **Overview questions get an expanded query.** A bag-of-terms embedder cannot see that
+  "summarize this document" is about the section headed *Professional Summary*. For questions
+  matching the summary/overview intent, retrieval embeds the question plus the thesaurus terms
+  `summary`, `profile`, and `overview`. The question sent to the model is unchanged; only the
+  retrieval vector is widened.
+- **One expanded-query rescue.** When the first dense pass returns nothing above the score floor,
+  retrieval retries once with the thesaurus expansion (`expand_query_for_embedding`, §7.2) before
+  abstaining. This catches synonym gaps such as *company* vs *experience* without weakening the
+  floor: the retry must still clear the same threshold. Lexical-mode requests are not retried
+  because they have no vector to expand.
 
 The query embedding is not cached in v1. An exact-question cache would help a demo but hides provider
 failures and complicates invalidation; it is deliberately absent. A future cache must key on
@@ -99,6 +109,20 @@ unanswerable question. The response distinguishes them via readiness/profile che
 `filters_applied`; the abstention reason is `no_relevant_evidence` only after the index is known
 healthy. An empty index is a `503 index_not_ready`, not a refusal.
 
+### 3.4 Opening chunks for scoped overviews
+
+A summary question scoped to one document (`filters.path_prefix = uploads/<id>.pdf`) has a structural
+problem: the title and profile block shares almost no vocabulary with "summarize", so similarity can
+rank it below both the floor and the project/education chunks. An overview is not a keyword lookup.
+
+For a scoped summary question the service therefore fetches the document's first chunks **by
+position** (`ORDER BY doc_id, ordinal LIMIT 3`) and treats them as evidence, not as score-floor
+candidates. They are placed first in the assembly order so the answer starts from the document's own
+description; the remaining slots come from normal ranking. This is deterministic, uses the same
+hand-written SQL pattern, and is scoped by the same filters as retrieval, so it cannot pull text
+from another document. If the ranked pass produced nothing above the floor, these opening chunks are
+also what keeps the request from abstaining.
+
 ---
 
 ## 4. Dedupe, ordering, and budgeting
@@ -137,6 +161,10 @@ If the comparison does not show a benefit, keep plain order and record the negat
 
 The **question goes last**, after the evidence. Instructions are in the system message. The order is
 recorded in `debug.assembly.order`.
+
+For a scoped overview question, the opening chunks from §3.4 are prepended to the ranked order and
+the combined list is trimmed to `top_k`; duplicates are removed by chunk id. Ordering after that
+point is unchanged, so the profile block leads and the strongest ranked evidence follows.
 
 ### 4.3 Token budget
 
@@ -357,15 +385,25 @@ When the chat provider is unavailable but evidence exists, the same deterministi
 evidence blocks:
 
 1. Parse the numbered `<evidence>` blocks in prompt (retrieval) order.
-2. Split each block into line/bullet units, then sentences; score each against the question
+2. **Overview questions take a breadth path instead.** Keyword overlap cannot select a summary,
+   because "summarize" names nothing that appears verbatim. For summary/overview intent the answerer
+   ranks blocks structurally: a chunk whose heading contains *summary/profile/about/overview* first,
+   then retrieval order, and takes the single most substantial line from each of the leading chunks,
+   one line per chunk. That yields a short bulleted overview instead of three quotes from one row.
+3. **Company/history questions may answer from the section heading.** Questions matching the
+   company/employer/work/experience/role/career intent accept evidence from a `Professional
+   Experience` block even when a line shares no sentence-level keyword. Dated entry lines
+   (`Coforge Aug 2025 – Present`) get an additional bonus, so "which companies and when" returns the
+   dated rows rather than abstaining.
+4. Split each block into line/bullet units, then sentences; score each against the question
    using content-word overlap, heading and block facets, label-line and current-intent bonuses,
    query expansion, and query bigrams.
-3. Keep up to 3 sentences (default), append the source marker, and keep the strongest chunk
+5. Keep up to 3 sentences (default), append the source marker, and keep the strongest chunk
    able to contribute several lines. A sentence from any other chunk must score within 80% of
    the best sentence, so the answer does not trail off into an unrelated section.
-4. Run the same citation/sentence validator. Extractive text is verbatim, so it should pass.
-5. Set `degraded={"mode":"extractive","reason":"llm_unavailable"}`, `grounded=true`.
-6. If no sentence clears the overlap threshold, return the typed abstention
+6. Run the same citation/sentence validator. Extractive text is verbatim, so it should pass.
+7. Set `degraded={"mode":"extractive","reason":"llm_unavailable"}`, `grounded=true`.
+8. If no sentence clears the overlap threshold, return the typed abstention
    (`insufficient_evidence`) instead of fabricating text.
 
 This is a fallback, not a substitute for generation. The answer is less fluent and does not
