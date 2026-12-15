@@ -104,6 +104,126 @@ def test_extractive_answer_abstains_without_evidence():
     assert result["used_markers"] == []
 
 
+def _resume_message() -> str:
+    return (
+        "<context>\n\n"
+        "[1] Sri Venkata Prabhas Guda - Resume — uploads/r.pdf (lines 1-8) "
+        "> Sri Venkata Prabhas Guda - Resume > Page 1\n"
+        "<evidence>\n"
+        "SRI VENKATA PRABHAS GUDA\n"
+        "Software Consultant | Hyderabad, Telangana, India\n"
+        "prabhasg03@gmail.com | linkedin.com/in/prabhasguda | github.com/prabhasg03\n"
+        "Professional Summary\n"
+        "Software Consultant with experience in backend and full-stack development using "
+        "Java, Spring Boot, and REST APIs.\n"
+        "</evidence>\n\n"
+        "[2] Sri Venkata Prabhas Guda - Resume — uploads/r.pdf (lines 20-28) "
+        "> Sri Venkata Prabhas Guda - Resume > Page 2 — Certifications\n"
+        "<evidence>\n"
+        "AWS Certified Developer – Associate Amazon Web Services | Jul 2026 – Jul 2029\n"
+        "Google Cloud Computing Foundations Certificate Google | Oct 2024\n"
+        "</evidence>\n\n"
+        "[3] Sri Venkata Prabhas Guda - Resume — uploads/r.pdf (lines 40-48) "
+        "> Sri Venkata Prabhas Guda - Resume > Page 2 — Projects\n"
+        "<evidence>\n"
+        "Developed a full-stack Internet Banking Portal with secure authentication, account "
+        "management, transaction processing, and administrative functionality.\n"
+        "Implemented JWT authentication, Spring Security, and role-based authorization.\n"
+        "</evidence>\n"
+        "</context>\n\n"
+        "<question>\n{question}\n</question>"
+    )
+
+
+def test_extractive_answer_expands_role_and_location_terms():
+    result = synthesise_extractive_answer(
+        _resume_message().format(question="What is his current role and where is he based?")
+    )
+    assert result["abstained"] is False
+    assert "Software Consultant" in result["answer"]
+    assert "Hyderabad" in result["answer"]
+
+
+def test_extractive_answer_uses_section_heading_for_certifications():
+    result = synthesise_extractive_answer(
+        _resume_message().format(question="Which certifications does he hold?")
+    )
+    assert result["abstained"] is False
+    assert result["used_markers"] == [2]
+    assert "AWS Certified" in result["answer"]
+
+
+def test_extractive_answer_selects_multiple_lines_from_one_marker():
+    message = (
+        "<context>\n\n"
+        "[1] Resume — uploads/r.pdf (lines 1-6) > Resume > Page 1 — Professional Experience\n"
+        "<evidence>\n"
+        "Coforge Aug 2025 – Present\n"
+        "Associate - Cloud & Infrastructure Hyderabad, Telangana, India\n"
+        "- Support cloud and infrastructure operations, contributing to application "
+        "reliability and issue resolution.\n"
+        "- Collaborate with cross-functional teams to troubleshoot technical issues and "
+        "support timely resolution of production and application problems.\n"
+        "</evidence>\n"
+        "</context>\n\n"
+        "<question>\nDescribe his cloud infrastructure and application support work.\n</question>"
+    )
+    result = synthesise_extractive_answer(message)
+
+    assert result["abstained"] is False
+    assert result["used_markers"] == [1]
+    assert "[1]." in result["answer"]
+    assert result["answer"].count("[1]") >= 2
+    assert "Support cloud and infrastructure operations" in result["answer"]
+
+
+def test_current_role_question_ignores_closed_date_ranges():
+    message = (
+        "<context>\n\n"
+        "[1] Resume — uploads/r.pdf (lines 1-8) > Resume > Page 1 — Professional Experience\n"
+        "<evidence>\n"
+        "Coforge Aug 2025 – Present\n"
+        "Associate - Cloud & Infrastructure Hyderabad, Telangana, India\n"
+        "- Support cloud and infrastructure operations and application reliability.\n"
+        "Cantilever Labs Jun 2024 – Aug 2024\n"
+        "Technical Content Developer – Intern Hyderabad, Telangana, India\n"
+        "- Created and tested coding challenges covering data structures and algorithms.\n"
+        "</evidence>\n"
+        "</context>\n\n"
+        "<question>\nWhat is his current role?\n</question>"
+    )
+    result = synthesise_extractive_answer(message)
+
+    assert result["abstained"] is False
+    assert "Coforge" in result["answer"]
+    assert "Cantilever" not in result["answer"]
+
+
+def test_cross_marker_evidence_must_be_nearly_as_strong_as_the_best_chunk():
+    message = (
+        "<context>\n\n"
+        "[1] Resume — uploads/r.pdf (lines 1-4) > Resume > Page 1 — Professional Experience\n"
+        "<evidence>\n"
+        "Coforge Aug 2025 – Present\n"
+        "Associate - Cloud & Infrastructure Hyderabad, Telangana, India\n"
+        "</evidence>\n\n"
+        "[2] Resume — uploads/r.pdf (lines 5-7) > Resume > Page 1\n"
+        "<evidence>\n"
+        "Software Consultant | Hyderabad, Telangana, India\n"
+        "AWS Certified Developer – Associate with experience across software development, "
+        "cloud technologies, AI/ML, and application engineering.\n"
+        "</evidence>\n"
+        "</context>\n\n"
+        "<question>\nWhat is his current role and where is he based?\n</question>"
+    )
+    result = synthesise_extractive_answer(message)
+
+    # The header line is a strong second source for role and location, but the
+    # certification summary is not: it must not pad the answer.
+    assert "Software Consultant" in result["answer"]
+    assert "AWS Certified" not in result["answer"]
+
+
 def test_local_chat_provider_returns_extractive_json():
     provider = LocalChatProvider(_settings(), max_words=50)
     payload = provider.complete_json(

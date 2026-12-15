@@ -352,18 +352,24 @@ can be tuned with data.
 
 ### 7.2 Extractive fallback (LLM unavailable)
 
-When the chat provider is unavailable but evidence exists:
+When the chat provider is unavailable but evidence exists, the same deterministic
+`synthesise_extractive_answer` function used by the local demo provider runs on the assembled
+evidence blocks:
 
-1. Take the top 3 assembled chunks (by retrieval score; after budget).
-2. Split each into sentences; score sentences by query content-word overlap + a small position bonus.
-3. Select up to 6 sentences, restore their original order, and append the chunk's marker.
-4. Prefix clearly: "The language model is unavailable. The most relevant evidence is:"
-5. Run the same citation/sentence validator. Extractive text is verbatim, so it should pass.
-6. Set `degraded={"mode":"extractive","reason":"llm_unavailable"}`, `grounded=true`.
-7. If no sentence can be extracted, return `503 upstream_unavailable`; do not fabricate.
+1. Parse the numbered `<evidence>` blocks in prompt (retrieval) order.
+2. Split each block into line/bullet units, then sentences; score each against the question
+   using content-word overlap, heading and block facets, label-line and current-intent bonuses,
+   query expansion, and query bigrams.
+3. Keep up to 3 sentences (default), append the source marker, and keep the strongest chunk
+   able to contribute several lines. A sentence from any other chunk must score within 80% of
+   the best sentence, so the answer does not trail off into an unrelated section.
+4. Run the same citation/sentence validator. Extractive text is verbatim, so it should pass.
+5. Set `degraded={"mode":"extractive","reason":"llm_unavailable"}`, `grounded=true`.
+6. If no sentence clears the overlap threshold, return the typed abstention
+   (`insufficient_evidence`) instead of fabricating text.
 
-This is a fallback, not a substitute for generation. The answer is less fluent and does not synthesise
-across chunks; the label tells the reader why.
+This is a fallback, not a substitute for generation. The answer is less fluent and does not
+synthesise across chunks; the label tells the reader why.
 
 ### 7.3 Lexical fallback (embedding unavailable)
 

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any
 
 _MARKER_RE = re.compile(r"\[(\d{1,2})\]")
 _ABSTENTION_PHRASES = (
@@ -59,9 +58,20 @@ def _split_sentences(text: str) -> list[str]:
         part = inline_code.sub(lambda _m: placeholder, part)
         protected.append(part)
     interleaved = "".join(protected)
+    # Mask initials ("M. Shamila") and common abbreviations so the dots inside them
+    # are not mistaken for sentence boundaries.
+    dot = "\x00DOT\x00"
+    interleaved = re.sub(r"\b([A-Z])\.(?=\s+[A-Z])", rf"\1{dot}", interleaved)
+    interleaved = re.sub(
+        r"\b(Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|etc|Inc|Ltd|Corp|St|Ave|Dept|Univ|Fig|No"
+        r"|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.",
+        rf"\1{dot}",
+        interleaved,
+        flags=re.IGNORECASE,
+    )
     # Split on sentence-ending punctuation followed by whitespace/capital.
     raw = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9(])", interleaved)
-    sentences = [s.strip() for s in raw if s.strip()]
+    sentences = [s.replace(dot, ".").strip() for s in raw if s.strip()]
     return sentences
 
 

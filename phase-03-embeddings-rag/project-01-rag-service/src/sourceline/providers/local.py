@@ -40,11 +40,40 @@ _WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+.-]*")
 _MARKER_RE = re.compile(r"\[\d{1,2}\]")
 _BLOCK_RE = re.compile(
     r"^\[(?P<marker>\d{1,2})\]\s+(?P<title>.*?)\s+—\s+(?P<doc_id>\S+)\s+"
-    r"\(lines (?P<start>\d+)-(?P<end>\d+)\)[^\n]*\n+"
+    r"\(lines (?P<start>\d+)-(?P<end>\d+)\)(?: > (?P<heading>[^\n]*))?\n+"
     r"<evidence>\n(?P<content>.*?)\n</evidence>",
     re.MULTILINE | re.DOTALL,
 )
 _QUESTION_RE = re.compile(r"<question>\n?(.*?)\n?</question>", re.DOTALL)
+_LABEL_LINE_RE = re.compile(r"^[A-Z][A-Za-z0-9 &/+.,'()#-]{0,40}:")
+_SENTENCE_END = (".", "!", "?", ":", ";")
+_CONTINUATION_WORDS = frozenset(
+    """
+    a an the of and or with in on at to for by from as using that which is are was
+    were be been being including per via into across within without
+    """.split()
+)
+_CONTACT_LINE_RE = re.compile(
+    r"(?:[\w.+-]+@[\w-]+\.[\w.]+)|(?:https?://|www\.)"
+    r"|(?:\blinkedin\.com/|\bgithub\.com/|\bgitlab\.com/)",
+    re.IGNORECASE,
+)
+_MONTHS = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)"
+_DATE_SEGMENT = rf"{_MONTHS}\.?\s+\d{{4}}"
+_DATE_RANGE_END_RE = re.compile(
+    rf"{_DATE_SEGMENT}\s*[\u2013\u2014-]\s*(?:Present|{_DATE_SEGMENT})$",
+    re.IGNORECASE,
+)
+_PAST_RANGE_RE = re.compile(
+    rf"{_DATE_SEGMENT}\s*[\u2013\u2014-]\s*{_DATE_SEGMENT}", re.IGNORECASE
+)
+_EXPERIENCE_HEADING_RE = re.compile(r"\b(?:experience|employment)\b", re.IGNORECASE)
+_CURRENT_QUESTION_RE = re.compile(
+    r"\b(?:current|currently|present|now|latest|today)\b", re.IGNORECASE
+)
+_CURRENT_EVIDENCE_RE = re.compile(
+    r"\b(?:present|current|currently|now|ongoing)\b", re.IGNORECASE
+)
 
 # Deliberately small: enough to remove the worst noise without an NLP dependency.
 STOPWORDS = frozenset(
@@ -59,6 +88,54 @@ STOPWORDS = frozenset(
     you your yours yourself yourselves use used using does explain describe tell give
     """.split()
 )
+
+
+# A deliberately small query-side thesaurus. It fixes the worst lexical misses of the
+# local demo (a question asks for a "role" but the resume says "Consultant") without
+# pretending to be semantic retrieval. Keys are stemmed content terms.
+_QUERY_EXPANSIONS: dict[str, tuple[str, ...]] = {
+    "role": ("title", "position", "designation", "consultant", "engineer", "developer", "job"),
+    "current": ("present", "latest", "now", "role"),
+    "bas": ("based", "base", "located", "location", "city", "place", "hyderabad", "india"),
+    "locat": ("location", "city", "place", "base", "hyderabad", "india"),
+    "live": ("location", "city", "place", "reside", "based"),
+    "contact": ("email", "mail", "phone", "linkedin", "github", "portfolio", "reach"),
+    "certification": ("certified", "certificate", "credential", "associate", "aws", "course"),
+    "credential": ("certification", "certificate", "certified", "course"),
+    "education": (
+        "degree", "bachelor", "b.tech", "btech", "university", "college", "graduate",
+        "cgpa", "gpa", "school", "intermediate",
+    ),
+    "educational": (
+        "education", "degree", "bachelor", "b.tech", "btech", "university", "college",
+        "graduate", "cgpa", "gpa", "school", "intermediate",
+    ),
+    "cgpa": ("gpa", "grade", "percentage", "marks", "score"),
+    "publication": ("paper", "publish", "ieee", "research", "journal", "conference", "author"),
+    "publish": ("paper", "ieee", "research", "journal", "conference"),
+    "research": ("paper", "publication", "ieee", "project"),
+    "project": ("application", "portal", "platform", "system", "built", "developed"),
+    "application": ("project", "app", "platform", "system"),
+    "technology": ("frameworks", "tools", "stacks", "language", "languages", "libraries"),
+    "framework": ("technology", "tools", "stacks", "libraries"),
+    "skill": ("language", "languages", "frameworks", "tools", "technology", "databases", "expertise"),
+    "experience": ("work", "role", "intern", "employment", "company"),
+    "company": ("employer", "organization", "firm"),
+    "intern": ("internship", "experience"),
+    "university": ("college", "institute", "education"),
+    "cloud": ("aws", "gcp", "azure", "infrastructure"),
+    "database": ("sql", "mysql", "data"),
+}
+
+
+def _expand_query(terms: list[str]) -> set[str]:
+    """Extra match terms derived from a small thesaurus, excluding the originals."""
+    base = set(terms)
+    expanded: set[str] = set()
+    for term in base:
+        for phrase in _QUERY_EXPANSIONS.get(term, ()):
+            expanded.update(content_terms(phrase))
+    return expanded - base
 
 
 def _stem(token: str) -> str:
@@ -200,10 +277,78 @@ def _parse_context(user: str) -> tuple[str, list[dict[str, Any]]]:
                 "doc_id": match.group("doc_id").strip(),
                 "start": int(match.group("start")),
                 "end": int(match.group("end")),
+                "heading": (match.group("heading") or "").strip(),
                 "content": match.group("content"),
             }
         )
     return question, blocks
+
+
+def _is_contact_line(line: str) -> bool:
+    """A line made mostly of email addresses, handles, or URLs."""
+    tokens = [token for token in line.split() if token not in {"|", "-", "\u2022"}]
+    if not tokens:
+        return False
+    hits = sum(1 for token in tokens if _CONTACT_LINE_RE.search(token))
+    return hits >= 2 or (hits > 0 and hits == len(tokens))
+
+
+def _continues(previous: str, line: str) -> bool:
+    """Whether ``line`` is a wrapped continuation of ``previous``."""
+    previous = previous.rstrip()
+    if not previous or previous.endswith(_SENTENCE_END):
+        return False
+    if _DATE_RANGE_END_RE.search(previous) and " | " not in line:
+        # Resume/project entry: the title line ends with a date range and the next
+        # line holds the role or stack. Certification rows use " | " and stay apart.
+        return True
+    if _is_contact_line(line):
+        return False
+    if previous.endswith("-"):
+        return bool(line) and line[0].islower()
+    if _LABEL_LINE_RE.match(previous):
+        return False
+    if previous.endswith(","):
+        return True
+    last_word = previous.rsplit(" ", 1)[-1].lower().strip(".,;:")
+    if last_word in _CONTINUATION_WORDS:
+        return True
+    return bool(line) and (line[0].islower() or line[0] in "([")
+
+
+def _evidence_units(text: str) -> list[str]:
+    """Split evidence into readable line/bullet units, then into sentences.
+
+    ``split_sentences`` alone cannot handle resumes and bullet lists because a line
+    without terminal punctuation runs into the next bullet. This joins only obvious
+    line wraps (comma, lowercase continuation, dangling connector) and keeps list
+    entries separate. Label lines such as ``Authors: ...`` are kept whole so that an
+    initial like ``M.`` does not split off the rest of the list.
+    """
+    units: list[str] = []
+    current = ""
+    for raw in text.split("\n"):
+        line = raw.strip()
+        if not line:
+            continue
+        if not current:
+            current = line
+            continue
+        if _continues(current, line):
+            current = f"{current}{'' if current.endswith('-') else ' '}{line}"
+        else:
+            units.append(current)
+            current = line
+    if current:
+        units.append(current)
+
+    sentences: list[str] = []
+    for unit in units:
+        if _LABEL_LINE_RE.match(unit):
+            sentences.append(unit)
+        else:
+            sentences.extend(split_sentences(unit))
+    return [sentence for sentence in sentences if sentence.strip()]
 
 
 def synthesise_extractive_answer(
@@ -212,6 +357,9 @@ def synthesise_extractive_answer(
     max_words: int = 150,
     max_sentences: int = 3,
     minimum_overlap: int = 1,
+    max_per_marker: int = 3,
+    min_score_ratio: float = 0.6,
+    cross_marker_min_score_ratio: float = 0.8,
 ) -> dict[str, Any]:
     """Select the best-overlapping cited sentences from the prompt's evidence.
 
@@ -227,25 +375,59 @@ def synthesise_extractive_answer(
     query_phrase = " ".join(query_terms)
     if not query_set:
         return _abstain("insufficient_evidence")
+    expanded_terms = _expand_query(query_terms)
+    match_terms = query_set | expanded_terms
+    query_bigrams = set(zip(query_terms, query_terms[1:], strict=False))
+    current_intent = bool(_CURRENT_QUESTION_RE.search(question))
 
     candidates: list[tuple[float, int, int, str]] = []
     for order, block in enumerate(blocks):
         cleaned = _clean_evidence(block["content"])
-        for sentence in split_sentences(cleaned):
+        heading_terms = set(content_terms(block.get("heading", "")))
+        block_terms = set(content_terms(cleaned))
+        heading_overlap = query_set & heading_terms
+        heading_extra = expanded_terms & heading_terms
+        heading_score = 2.0 * len(heading_overlap) + len(heading_extra)
+        # Reward sections that cover several facets of the question at once. A
+        # skills section that mentions languages, backend, and tools is a better
+        # answer source than a title that happens to repeat one query word.
+        block_score = 0.5 * min(len(match_terms & block_terms), 4)
+        experience_block = bool(_EXPERIENCE_HEADING_RE.search(block.get("heading", "")))
+        for sentence in _evidence_units(cleaned):
             sentence = _sanitise_sentence(sentence)
             words = sentence.split()
             if len(words) < 5 or len(words) > 90:
                 continue
+            if (
+                current_intent
+                and experience_block
+                and _PAST_RANGE_RE.search(sentence)
+                and not _CURRENT_EVIDENCE_RE.search(sentence)
+            ):
+                # A closed date range is a past role; do not offer it as "current".
+                continue
             sentence_terms = content_terms(sentence)
             sentence_set = set(sentence_terms)
             overlap = query_set & sentence_set
-            if len(overlap) < minimum_overlap:
+            extra = expanded_terms & sentence_set
+            if len(overlap) + len(extra) < minimum_overlap:
                 continue
-            score = float(len(overlap))
+            score = float(len(overlap)) + 0.75 * len(extra)
             if query_phrase and query_phrase in " ".join(sentence_terms):
                 score += 3.0
+            if query_bigrams:
+                sentence_bigrams = set(
+                    zip(sentence_terms, sentence_terms[1:], strict=False)
+                )
+                score += float(len(query_bigrams & sentence_bigrams))
             # Prefer focused sentences: the same overlap in fewer words is stronger.
             score += 0.75 * len(overlap) / math.sqrt(max(1, len(sentence_set)))
+            score += heading_score + block_score
+            if _LABEL_LINE_RE.match(sentence):
+                # "Backend: ..." style attribute lines answer "which" questions well.
+                score += 0.75
+            if current_intent and _CURRENT_EVIDENCE_RE.search(sentence):
+                score += 1.0
             candidates.append((score, block["marker"], order, sentence))
 
     if not candidates:
@@ -253,16 +435,26 @@ def synthesise_extractive_answer(
 
     candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
 
+    # Do not pad the answer with sentences that are much weaker than the best one.
+    # The strongest chunk is allowed to contribute several lines (skills lists,
+    # experience entries); any other chunk must be nearly as strong, otherwise a
+    # resume answer trails off into unrelated projects.
+    best_score, best_marker = candidates[0][0], candidates[0][1]
+    same_marker_floor = best_score * min_score_ratio
+    cross_marker_floor = best_score * cross_marker_min_score_ratio
     chosen: list[tuple[int, str]] = []
-    used_markers: set[int] = set()
+    marker_counts: Counter[int] = Counter()
     used_text: set[str] = set()
-    for _score, marker, _order, sentence in candidates:
-        if marker in used_markers:
+    for score, marker, _order, sentence in candidates:
+        floor = same_marker_floor if marker == best_marker else cross_marker_floor
+        if score < floor:
+            continue
+        if marker_counts[marker] >= max_per_marker:
             continue
         key = sentence.lower()[:120]
         if key in used_text:
             continue
-        used_markers.add(marker)
+        marker_counts[marker] += 1
         used_text.add(key)
         chosen.append((marker, sentence))
         if len(chosen) >= max_sentences:
@@ -272,6 +464,7 @@ def synthesise_extractive_answer(
         return _abstain("insufficient_evidence")
 
     parts: list[str] = []
+    emitted: list[int] = []
     words_used = 0
     for marker, sentence in chosen:
         sentence = sentence.rstrip(" .;:!?")
@@ -281,6 +474,7 @@ def synthesise_extractive_answer(
         if parts and words_used + len(sentence_words) > max_words:
             break
         parts.append(f"{sentence} [{marker}].")
+        emitted.append(marker)
         words_used += len(sentence_words)
 
     if not parts:
@@ -290,7 +484,7 @@ def synthesise_extractive_answer(
         "answer": " ".join(parts),
         "abstained": False,
         "abstention_reason": None,
-        "used_markers": sorted(used_markers),
+        "used_markers": sorted(set(emitted)),
     }
 
 
