@@ -1,11 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
-const EXAMPLES = [
+const CORPUS_SUGGESTIONS = [
   'How does HNSW trade recall for speed?',
   'How is a document chunked and embedded?',
   'How do retries and circuit breakers work together?',
   'What makes a RAG answer grounded?',
   'How should query logs protect privacy?',
+]
+
+const UPLOAD_SUGGESTIONS = [
+  'Summarize the uploaded PDFs in three points',
+  'What facts, dates, and figures do the uploads contain?',
+  'Compare what the uploaded documents say',
+  'Which sections does each upload cover?',
+]
+
+const DOCUMENT_FALLBACK_SUGGESTIONS = [
+  'Summarize this document in three points',
+  'What are the key facts, dates, and figures?',
+  'List the main sections and what each one covers',
+  'What names, organizations, or terms appear most often?',
 ]
 
 const REASON_LABELS = {
@@ -554,7 +568,7 @@ function UploadsPanel({
 
 export default function App() {
   const [tab, setTab] = useState('ask')
-  const [question, setQuestion] = useState(EXAMPLES[0])
+  const [question, setQuestion] = useState(CORPUS_SUGGESTIONS[0])
   const [phase, setPhase] = useState('')
   const [topic, setTopic] = useState('')
   const [docType, setDocType] = useState('')
@@ -572,6 +586,7 @@ export default function App() {
   const [stats, setStats] = useState(null)
   const [statsError, setStatsError] = useState('')
   const [activeMarker, setActiveMarker] = useState(null)
+  const [scopeSections, setScopeSections] = useState([])
   const inputRef = useRef(null)
 
   const loadStats = useCallback(() => {
@@ -617,6 +632,60 @@ export default function App() {
     () => uploads.find((doc) => doc.doc_id === scope) || null,
     [uploads, scope],
   )
+
+  // Suggested questions follow the active scope. For a single PDF, read its sections
+  // from the document detail endpoint so the chips name what the file actually covers.
+  useEffect(() => {
+    const isDocument = Boolean(scope) && scope !== 'uploads/'
+    if (!isDocument) {
+      setScopeSections([])
+      return undefined
+    }
+    let cancelled = false
+    const path = scope.split('/').map(encodeURIComponent).join('/')
+    api(`/v1/documents/${path}`)
+      .then((data) => {
+        if (cancelled) return
+        const sections = []
+        for (const chunk of data?.chunks || []) {
+          const trail = parseHeading(chunk.heading_path)
+          const section = trail.section
+          if (
+            section &&
+            !/^Page\s+\d+$/i.test(section) &&
+            !sections.includes(section)
+          ) {
+            sections.push(section)
+          }
+          if (sections.length >= 4) break
+        }
+        setScopeSections(sections)
+      })
+      .catch(() => {
+        if (!cancelled) setScopeSections([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [scope])
+
+  const suggestions = useMemo(() => {
+    if (!scope) return CORPUS_SUGGESTIONS
+    if (scope === 'uploads/') return UPLOAD_SUGGESTIONS
+    const fromSections = scopeSections
+      .slice(0, 3)
+      .map((section) => `What does this document say about ${section}?`)
+    if (!fromSections.length) return DOCUMENT_FALLBACK_SUGGESTIONS
+    return [DOCUMENT_FALLBACK_SUGGESTIONS[0], ...fromSections].slice(0, 4)
+  }, [scope, scopeSections])
+
+  const suggestionLabel = !scope
+    ? 'Suggested for the corpus'
+    : scope === 'uploads/'
+      ? 'Suggested for your uploads'
+      : scopedUpload
+        ? `Suggested for "${scopedUpload.title}"`
+        : 'Suggested for this PDF'
 
   async function ask(event) {
     event?.preventDefault()
@@ -782,8 +851,9 @@ export default function App() {
                 </div>
               </form>
 
+              <p className="suggestion-label">{suggestionLabel}</p>
               <div className="example-row">
-                {EXAMPLES.map((example) => (
+                {suggestions.map((example) => (
                   <button
                     type="button"
                     key={example}

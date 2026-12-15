@@ -296,6 +296,14 @@ input[type='number']:focus {
   cursor: wait;
 }
 
+.suggestion-label {
+  margin: 14px 0 -4px;
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+
 .example-row {
   display: flex;
   flex-wrap: wrap;
