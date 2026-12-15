@@ -491,10 +491,13 @@ story.append(P("<b>Local embedder.</b> <tt>providers/local.py</tt> normalises te
                "maps to the same vector, so ingestion is reproducible and the demo needs no network. Cosine scores are "
                "smaller than a trained model's, so the service automatically applies a lower score floor "
                "(<tt>0.04/0.01</tt>) when the local providers are active; an explicit <tt>SCORE_FLOOR</tt> still wins.", body))
-story.append(P("<b>Local answerer.</b> It parses the numbered <tt>&lt;evidence&gt;</tt> blocks, scores sentences against the "
-               "question terms, and emits an extractive answer where every sentence ends with the marker of the block it "
-               "came from. It abstains when nothing clears the overlap threshold. Because the answer is copied from "
-               "evidence, it is grounded by construction — the same citation validator still runs.", body))
+story.append(P("<b>Local answerer.</b> It parses the numbered <tt>&lt;evidence&gt;</tt> blocks, scores candidate lines and "
+               "sentences against the question (heading and block facets, label lines, query expansion, bigrams), and "
+               "emits an extractive answer where every sentence ends with the marker of the block it came from. The "
+               "strongest chunk may contribute several lines; any other chunk must score within 80% of it, so an answer "
+               "does not trail off into unrelated projects. It abstains when nothing clears the overlap threshold. "
+               "Because the answer is copied from evidence, it is grounded by construction — the same citation validator "
+               "still runs.", body))
 story.append(P("<b>Profile safety.</b> <tt>PROFILE_KEY</tt> uses <tt>effective_embedding_model</tt> (e.g. "
                "<tt>local-hash-v1</tt>), so local vectors can never be silently mixed with OpenAI vectors. Switching "
                "providers is therefore detected as a profile change and requires a full reindex.", body))
@@ -504,9 +507,13 @@ story.append(bullets([
     "<b>Four tabs.</b> Ask (question, scope, filters, citations, abstention card, optional debug payload), "
     "Documents (browse documents and their chunks), Upload PDF (upload, list, delete, ask this PDF), and "
     "How it works (the pipeline explained).",
-    "<b>Citations and refusal are first-class UI.</b> Markers are highlighted in the answer; each citation card shows "
-    "title, path, heading, line range, score, excerpt, and a source link. A refusal shows the typed reason and the "
-    "closest sources, clearly labelled as not evidence.",
+    "<b>Citations and refusal are first-class UI.</b> Markers in an answer are buttons: clicking one "
+    "scrolls to and highlights its card, and hovering a card highlights the matching markers. Each card "
+    "shows title, path, page and section, line range, score, excerpt, and a source link. A refusal shows "
+    "the typed reason and the closest sources, clearly labelled as not evidence.",
+    "<b>The index is inspectable.</b> The Documents tab previews the exact indexed text of each chunk "
+    "(from <tt>GET /v1/documents/{doc_key}</tt>), so extraction and chunk boundaries can be checked "
+    "without opening the database.",
     "<b>Same origin in production.</b> <tt>npm run build</tt> emits <tt>../static</tt>, which FastAPI mounts at <tt>/</tt>. "
     "The dev server proxies <tt>/v1</tt> to the API. The Dockerfile builds the UI in a Node stage and copies the bundle "
     "into the Python image.",
@@ -519,6 +526,10 @@ story.append(bullets([
     "<b>Extract, never store.</b> <tt>pypdf</tt> reads selectable text page by page; the service synthesises Markdown "
     "(<tt># Title</tt>, <tt>## Page N</tt>) and discards the raw bytes. Scanned/image-only PDFs fail with a clear "
     "422 instead of indexing empty pages — OCR is out of scope.",
+    "<b>Repair before chunking.</b> NFKC normalisation, U+FFFD repair (in-word hyphen, line bullet, otherwise en dash), "
+    "bullet-glyph normalisation, and line-break de-hyphenation keep words and list items intact. Recognised headings "
+    "become <tt>## Page N — Section</tt>, a page starting mid-section is marked <tt>(continued)</tt>, and short "
+    "contact/URL lines get a <tt>Contact:</tt> prefix so a lexical retriever can reach them.",
     "<b>Reuse the whole pipeline.</b> The synthetic Markdown becomes a normal <tt>Document</tt> with "
     "<tt>doc_id=uploads/&lt;sha&gt;-&lt;slug&gt;.pdf</tt> and <tt>doc_type=other</tt>, then the existing chunker, "
     "embedding cache, and upsert transaction run unchanged.",
@@ -540,13 +551,13 @@ story.append(section_table(
         ["config.py", "Foundation", "Validated settings + derived PROFILE_KEY, provider mode"],
         ["domain/corpus.py", "Domain", "Discovery, normalisation, hashing, manifest"],
         ["domain/chunking.py", "Domain", "Structural Markdown chunker, exact line slices"],
-        ["domain/pdf.py", "Domain", "PDF text extraction → synthetic Markdown Document"],
+        ["domain/pdf.py", "Domain", "PDF extraction, glyph repair, section-aware Markdown Document"],
         ["domain/tokens.py", "Domain", "Pinned tiktoken counter + budget arithmetic"],
         ["domain/prompt.py", "Domain", "System prompt, sanitisation, evidence packing"],
         ["domain/citations.py", "Domain", "Marker parsing, sentence coverage, truth table"],
         ["domain/abstention.py", "Domain", "Pre/post abstention policy + fixed answer"],
         ["providers/base.py", "Providers", "EmbeddingProvider / ChatProvider protocols"],
-        ["providers/local.py", "Providers", "Offline hashed embedder + extractive answerer"],
+        ["providers/local.py", "Providers", "Offline hashed embedder + section-aware extractive answerer"],
         ["providers/fake.py", "Providers", "Deterministic fakes with call counting"],
         ["providers/openai_compatible.py", "Providers", "httpx adapter for OpenAI/Azure/Ollama"],
         ["resilience/*", "Resilience", "classify, retry, deadline, breaker, rate limit"],
@@ -558,7 +569,7 @@ story.append(section_table(
         ["api/routes_query.py", "API", "POST /v1/query"],
         ["api/routes_uploads.py", "API", "POST/GET/DELETE /v1/uploads"],
         ["api/routes_health.py", "API", "Health, readiness, public stats"],
-        ["frontend/src/App.jsx", "Frontend", "Ask / Documents / About UI"],
+        ["frontend/src/App.jsx", "Frontend", "Ask / Documents / Upload / About UI with citation jumps"],
         ["eval.py", "Evaluation", "Golden harness + attribution + report"],
         ["observability/metrics.py", "Observability", "Counter/gauge/histogram registry"],
         ["maintenance.py", "Ops", "Retention + idempotency expiry"],
