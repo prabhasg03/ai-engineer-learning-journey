@@ -201,6 +201,11 @@ pre {
   background: rgba(255, 255, 255, 0.04);
 }
 
+.tabs button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .tabs button.active {
   color: var(--accent-ink);
   background: linear-gradient(145deg, #5be9c9, #25b999);
@@ -416,11 +421,31 @@ input[type='number']:focus {
 }
 
 .citation-marker {
+  border: 0;
+  background: none;
+  padding: 0 1px;
+  margin: 0 1px;
   color: var(--amber);
+  font-family: inherit;
   font-weight: 700;
   font-size: 12px;
+  line-height: 0;
   vertical-align: super;
-  margin: 0 1px;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.citation-marker:hover,
+.citation-marker:focus-visible {
+  background: rgba(244, 184, 96, 0.18);
+  color: #ffd9a8;
+  outline: none;
+}
+
+.citation-marker.active {
+  background: var(--amber);
+  color: #251703;
 }
 
 .degraded-note {
@@ -461,6 +486,14 @@ input[type='number']:focus {
   border: 1px solid var(--border);
   border-radius: 12px;
   padding: 13px 15px;
+  scroll-margin: 24px;
+  transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
+}
+
+.citation-card.active {
+  border-color: rgba(244, 184, 96, 0.55);
+  background: rgba(244, 184, 96, 0.05);
+  box-shadow: 0 0 0 3px rgba(244, 184, 96, 0.1);
 }
 
 .citation-head {
@@ -504,9 +537,51 @@ input[type='number']:focus {
 }
 
 .citation-meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
   color: var(--muted);
   font-size: 12px;
   margin: 9px 0 6px;
+}
+
+.citation-section {
+  font-weight: 600;
+  color: #c6d3e8;
+}
+
+.citation-lines {
+  color: var(--faint);
+  font-family: 'JetBrains Mono', 'Consolas', monospace;
+  font-size: 10.5px;
+}
+
+.page-pill,
+.continued-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  border: 1px solid rgba(55, 211, 176, 0.3);
+  background: rgba(55, 211, 176, 0.08);
+  color: #b8f5e5;
+}
+
+.continued-pill {
+  border-color: rgba(94, 137, 255, 0.3);
+  background: rgba(94, 137, 255, 0.08);
+  color: #c3d4ff;
+}
+
+.citation-trail {
+  margin: 0 0 7px;
+  color: var(--faint);
+  font-size: 11px;
+  overflow-wrap: anywhere;
 }
 
 .citation-excerpt {
@@ -859,6 +934,14 @@ input[type='number']:focus {
   font-size: 13px;
 }
 
+.chunk-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
 .chunk-ordinal {
   color: var(--accent);
   font-family: 'JetBrains Mono', 'Consolas', monospace;
@@ -870,6 +953,32 @@ input[type='number']:focus {
   font-size: 10.5px;
   margin-top: 5px;
   font-family: 'JetBrains Mono', 'Consolas', monospace;
+}
+
+.chunk-preview {
+  margin-top: 8px;
+}
+
+.chunk-preview summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.chunk-preview pre {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.24);
+  color: #c6d3e8;
+  font-size: 11px;
+  line-height: 1.6;
 }
 
 .about {

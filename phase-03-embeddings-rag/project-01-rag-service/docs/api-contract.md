@@ -23,7 +23,7 @@ semantics, examples, and limits; if the two disagree, the OpenAPI file wins and 
 | `GET` | `/v1/stats` | public | Aggregate counts and 24 h rates |
 | `POST` | `/v1/query` | public* | Ask a question; grounded answer + citations |
 | `GET` | `/v1/documents` | public | Paginated document list |
-| `GET` | `/v1/documents/{doc_key}` | public | Document metadata + chunk summaries |
+| `GET` | `/v1/documents/{doc_key}` | public | Document metadata + chunks with indexed text |
 | `GET` | `/v1/citations/{chunk_id}` | public | Resolve a citation to its source text |
 | `POST` | `/v1/uploads` | open* / admin | Upload a PDF; extract, chunk, embed, index |
 | `GET` | `/v1/uploads` | public | List user-uploaded PDFs |
@@ -419,8 +419,9 @@ grows).
 
 The `doc_key` is the POSIX relative path. The server route uses a path converter, so slashes are part
 of the value; URL-encode spaces and Unicode, not the `/` separators. The server normalises the value,
-rejects `..`, backslashes, absolute paths, and anything outside the corpus root. Response adds chunk
-summaries (no full text):
+rejects `..`, backslashes, absolute paths, and anything outside the corpus root. Response includes
+each chunk's structural slice and the exact indexed text, so a client can preview what retrieval
+sees:
 
 ```json
 {
@@ -429,17 +430,16 @@ summaries (no full text):
   "phase": 3,
   "topic": 25,
   "doc_type": "notes",
-  "content_hash": "5e2c...",
-  "word_count": 3180,
-  "indexed_at": "2026-10-26T10:12:31Z",
-  "source_url": "https://github.com/...",
+  "chunk_count": 12,
   "chunks": [
     {
       "chunk_id": "c_2f9a...",
-      "heading": "5.3 HNSW — hierarchical navigable small world graphs",
-      "lines": [134, 158],
-      "token_count": 284,
-      "ordinal": 4
+      "chunk_key": "5-3-hnsw-hierarchical-navigable-small-world-graphs#4",
+      "ordinal": 4,
+      "heading_path": "Topic 25 — pgvector > 5.3 HNSW — hierarchical navigable small world graphs",
+      "start_line": 134,
+      "end_line": 158,
+      "content": "5.3 HNSW — hierarchical navigable small world graphs\n\nHNSW builds ..."
     }
   ]
 }

@@ -47,7 +47,9 @@ a stretch goal, not part of v1.
 - **Accepts uploaded PDFs** through `POST /v1/uploads`: extractable text is turned into Markdown,
   chunked, and embedded into the same index under the reserved `uploads/` doc-id prefix. The raw
   file is never stored, and scanned/image-only PDFs are rejected with a clear `422` instead of being
-  OCR'd. Questions can then be scoped to one upload or to all uploads with the existing
+  OCR'd. Extraction repairs replacement glyphs and line-break hyphenation, promotes recognised
+  headings to `## Page N — Section` boundaries, and labels bare contact lines so a lexical retriever
+  can reach them. Questions can then be scoped to one upload or to all uploads with the existing
   `filters.path_prefix` (`uploads/<id>.pdf` or `uploads/`).
 - **Answers** `POST /v1/query` with prose plus structured citations:
 
@@ -195,6 +197,11 @@ curl -s http://127.0.0.1:8000/v1/query \
 `frontend/` is React 18 + Vite. A production build writes to `static/`, which FastAPI
 mounts at `/` on the same origin. For hot reload, use `dev_local.bat`; the Vite dev
 server proxies `/v1` to the API on port 8000.
+
+Citation cards show the source page and section, and the `[n]` markers in an answer are
+buttons: clicking one scrolls to and highlights its card. The Documents tab previews the
+exact indexed text of each chunk, which makes extraction and chunking inspectable without
+opening the database.
 
 ```bash
 cd frontend

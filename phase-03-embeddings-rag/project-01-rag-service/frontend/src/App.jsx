@@ -16,6 +16,13 @@ const REASON_LABELS = {
   index_not_ready: 'The vector index is not ready yet.',
 }
 
+const TABS = [
+  { id: 'ask', label: 'Ask' },
+  { id: 'documents', label: 'Documents' },
+  { id: 'uploads', label: 'Upload PDF' },
+  { id: 'about', label: 'How it works' },
+]
+
 async function api(path, options) {
   const response = await fetch(path, options)
   const text = await response.text()
@@ -42,6 +49,30 @@ function shortDocId(docId) {
   const parts = docId.split('/')
   if (parts.length <= 2) return docId
   return `.../${parts.slice(-2).join('/')}`
+}
+
+const PAGE_LABEL_RE = /^Page\s+(\d+)\b/i
+
+function parseHeading(heading) {
+  const segments = String(heading || '')
+    .split(' > ')
+    .map((part) => part.trim())
+    .filter(Boolean)
+  const label = segments[segments.length - 1] || ''
+  const pageMatch = label.match(PAGE_LABEL_RE)
+  const page = pageMatch ? Number(pageMatch[1]) : null
+  let section = label
+  if (pageMatch) {
+    section = label.slice(pageMatch[0].length).replace(/^[\s\u2013\u2014-]+/, '').trim()
+  }
+  const continued = /\(continued\)$/i.test(section)
+  if (continued) section = section.replace(/\s*\(continued\)$/i, '').trim()
+  return {
+    parent: segments.slice(0, -1),
+    page,
+    section: section || (page ? `Page ${page}` : label),
+    continued,
+  }
 }
 
 function formatBytes(value) {
@@ -76,39 +107,74 @@ function ProviderBadge({ stats }) {
   )
 }
 
-function AnswerText({ text }) {
+function AnswerText({ text, activeMarker, onSelectMarker }) {
   const parts = String(text || '').split(/(\[\d{1,2}\])/g)
   return (
     <p className="answer-text">
-      {parts.map((part, index) =>
-        /^\[\d{1,2}\]$/.test(part) ? (
-          <span className="citation-marker" key={index}>
-            {part}
-          </span>
-        ) : (
-          <span key={index}>{part}</span>
-        ),
-      )}
+      {parts.map((part, index) => {
+        const match = part.match(/^\[(\d{1,2})\]$/)
+        if (!match) return <span key={index}>{part}</span>
+        const marker = Number(match[1])
+        return (
+          <button
+            type="button"
+            key={index}
+            className={`citation-marker ${activeMarker === marker ? 'active' : ''}`}
+            aria-label={`Jump to source ${marker}`}
+            title={`Jump to source ${marker}`}
+            onClick={() => onSelectMarker?.(marker)}
+          >
+            {match[0]}
+          </button>
+        )
+      })}
     </p>
   )
 }
 
-function CitationCard({ citation }) {
+function CitationCard({ citation, active, onHover }) {
+  const marker = citation.marker ?? null
+  const cardId = `citation-${marker ?? citation.chunk_id}`
+  const trail = useMemo(() => parseHeading(citation.heading), [citation.heading])
+  const [start, end] = citation.lines || []
+  const parentTrail = trail.parent.filter((part) => part !== citation.title)
   return (
-    <li className="citation-card">
+    <li
+      id={cardId}
+      className={`citation-card ${active ? 'active' : ''}`}
+      tabIndex={-1}
+      onMouseEnter={() => onHover?.(marker)}
+      onMouseLeave={() => onHover?.(null)}
+      onFocus={() => onHover?.(marker)}
+      onBlur={() => onHover?.(null)}
+    >
       <div className="citation-head">
-        <span className="citation-number">[{citation.marker ?? '?'}]</span>
+        <span className="citation-number">[{marker ?? '?'}]</span>
         <div className="citation-title">
           <strong>{citation.title}</strong>
           <span className="citation-path">{citation.doc_id}</span>
         </div>
         {typeof citation.score === 'number' && (
-          <span className="score-pill">{citation.score.toFixed(3)}</span>
+          <span className="score-pill" title="Retrieval score for this chunk">
+            {citation.score.toFixed(3)}
+          </span>
         )}
       </div>
       <div className="citation-meta">
-        {citation.heading} &middot; lines {citation.lines?.[0]}-{citation.lines?.[1]}
+        {trail.page != null && <span className="page-pill">Page {trail.page}</span>}
+        <span className="citation-section">{trail.section}</span>
+        {trail.continued && <span className="continued-pill">continued</span>}
+        {Number.isInteger(start) && Number.isInteger(end) && (
+          <span className="citation-lines">
+            lines {start}&ndash;{end}
+          </span>
+        )}
       </div>
+      {parentTrail.length > 0 && (
+        <p className="citation-trail" title={citation.heading}>
+          {parentTrail.join(' \u203a ')}
+        </p>
+      )}
       <p className="citation-excerpt">{citation.excerpt}</p>
       {citation.url && (
         <a className="citation-link" href={citation.url} target="_blank" rel="noreferrer">
@@ -231,7 +297,12 @@ function DocumentsPanel() {
   }
 
   return (
-    <div className="documents-layout">
+    <div
+      className="documents-layout"
+      role="tabpanel"
+      id="panel-documents"
+      aria-labelledby="tab-documents"
+    >
       <section className="documents-list">
         <div className="panel-heading">
           <h2>Corpus documents</h2>
@@ -240,6 +311,7 @@ function DocumentsPanel() {
         <input
           className="text-input"
           placeholder="Filter by path or title"
+          aria-label="Filter documents by path or title"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
@@ -251,6 +323,7 @@ function DocumentsPanel() {
               <button
                 type="button"
                 className={`document-row ${selected === doc.doc_id ? 'active' : ''}`}
+                aria-pressed={selected === doc.doc_id}
                 onClick={() => openDocument(doc.doc_id)}
               >
                 <span className="document-title">{doc.title}</span>
@@ -264,6 +337,11 @@ function DocumentsPanel() {
             </li>
           ))}
         </ul>
+        {!loading && !filtered.length && (
+          <p className="muted">
+            {documents.length ? 'No document matches that filter.' : 'No documents indexed yet.'}
+          </p>
+        )}
       </section>
 
       <section className="document-detail">
@@ -277,17 +355,31 @@ function DocumentsPanel() {
             </div>
             <p className="document-path large">{detail.doc_id}</p>
             <ul className="chunk-list">
-              {detail.chunks.map((chunk) => (
-                <li key={chunk.chunk_id}>
-                  <div className="chunk-head">
-                    <span className="chunk-ordinal">#{chunk.ordinal}</span>
-                    <span>{chunk.heading_path || '(no heading)'}</span>
-                  </div>
-                  <div className="chunk-meta">
-                    lines {chunk.start_line}-{chunk.end_line} &middot; {chunk.chunk_id}
-                  </div>
-                </li>
-              ))}
+              {detail.chunks.map((chunk) => {
+                const trail = parseHeading(chunk.heading_path)
+                return (
+                  <li key={chunk.chunk_id}>
+                    <div className="chunk-head">
+                      <span className="chunk-ordinal">#{chunk.ordinal}</span>
+                      <span className="chunk-title">
+                        {trail.page != null && <span className="page-pill">Page {trail.page}</span>}
+                        {trail.section}
+                        {trail.continued && <span className="continued-pill">continued</span>}
+                      </span>
+                    </div>
+                    <div className="chunk-meta">
+                      lines {chunk.start_line}-{chunk.end_line} &middot; {chunk.chunk_id} &middot;{' '}
+                      {chunk.content?.length ?? 0} chars
+                    </div>
+                    {chunk.content && (
+                      <details className="chunk-preview">
+                        <summary>Preview indexed text</summary>
+                        <pre>{chunk.content}</pre>
+                      </details>
+                    )}
+                  </li>
+                )
+              })}
             </ul>
           </>
         )}
@@ -359,7 +451,12 @@ function UploadsPanel({
   }
 
   return (
-    <div className="uploads-layout">
+    <div
+      className="uploads-layout"
+      role="tabpanel"
+      id="panel-uploads"
+      aria-labelledby="tab-uploads"
+    >
       <section className="uploads-form-card">
         <div className="panel-heading">
           <h2>Upload a PDF</h2>
@@ -474,6 +571,7 @@ export default function App() {
   const [error, setError] = useState('')
   const [stats, setStats] = useState(null)
   const [statsError, setStatsError] = useState('')
+  const [activeMarker, setActiveMarker] = useState(null)
   const inputRef = useRef(null)
 
   const loadStats = useCallback(() => {
@@ -529,6 +627,7 @@ export default function App() {
     }
     setLoading(true)
     setError('')
+    setActiveMarker(null)
     try {
       const filters = {}
       if (scope) {
@@ -575,6 +674,27 @@ export default function App() {
     setScope('')
   }
 
+  const focusCitation = useCallback((marker) => {
+    setActiveMarker(marker)
+    if (marker == null) return
+    const node = document.getElementById(`citation-${marker}`)
+    node?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }, [])
+
+  function handleTabKeyDown(event, index) {
+    const handled = ['ArrowRight', 'ArrowLeft', 'Home', 'End']
+    if (!handled.includes(event.key)) return
+    event.preventDefault()
+    let nextIndex = index
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % TABS.length
+    if (event.key === 'ArrowLeft') nextIndex = (index - 1 + TABS.length) % TABS.length
+    if (event.key === 'Home') nextIndex = 0
+    if (event.key === 'End') nextIndex = TABS.length - 1
+    const next = TABS[nextIndex]
+    setTab(next.id)
+    requestAnimationFrame(() => document.getElementById(`tab-${next.id}`)?.focus())
+  }
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -593,35 +713,23 @@ export default function App() {
         </div>
       </header>
 
-      <nav className="tabs">
-        <button
-          type="button"
-          className={tab === 'ask' ? 'active' : ''}
-          onClick={() => setTab('ask')}
-        >
-          Ask
-        </button>
-        <button
-          type="button"
-          className={tab === 'documents' ? 'active' : ''}
-          onClick={() => setTab('documents')}
-        >
-          Documents
-        </button>
-        <button
-          type="button"
-          className={tab === 'uploads' ? 'active' : ''}
-          onClick={() => setTab('uploads')}
-        >
-          Upload PDF
-        </button>
-        <button
-          type="button"
-          className={tab === 'about' ? 'active' : ''}
-          onClick={() => setTab('about')}
-        >
-          How it works
-        </button>
+      <nav className="tabs" role="tablist" aria-label="Sourceline views">
+        {TABS.map((item, index) => (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            id={`tab-${item.id}`}
+            aria-selected={tab === item.id}
+            aria-controls={`panel-${item.id}`}
+            tabIndex={tab === item.id ? 0 : -1}
+            className={tab === item.id ? 'active' : ''}
+            onClick={() => setTab(item.id)}
+            onKeyDown={(event) => handleTabKeyDown(event, index)}
+          >
+            {item.label}
+          </button>
+        ))}
       </nav>
 
       <main>
@@ -635,7 +743,12 @@ export default function App() {
         )}
 
         {tab === 'ask' && (
-          <div className="ask-layout">
+          <div
+            className="ask-layout"
+            role="tabpanel"
+            id="panel-ask"
+            aria-labelledby="tab-ask"
+          >
             <section className="ask-main">
               <form className="ask-form" onSubmit={ask}>
                 <label htmlFor="question">
@@ -706,7 +819,10 @@ export default function App() {
               )}
 
               {result && !loading && (
-                <article className={`result-card ${result.abstained ? 'abstained' : ''}`}>
+                <article
+                  className={`result-card ${result.abstained ? 'abstained' : ''}`}
+                  aria-live="polite"
+                >
                   <div className="result-head">
                     <span className={`answer-state ${result.abstained ? 'refused' : 'grounded'}`}>
                       {result.abstained ? 'Abstained' : 'Grounded answer'}
@@ -718,7 +834,11 @@ export default function App() {
                     <AbstentionCard result={result} />
                   ) : (
                     <>
-                      <AnswerText text={result.answer} />
+                      <AnswerText
+                        text={result.answer}
+                        activeMarker={activeMarker}
+                        onSelectMarker={focusCitation}
+                      />
                       {result.degraded && (
                         <p className="degraded-note">
                           Degraded mode: {result.degraded.mode} ({result.degraded.reason})
@@ -729,7 +849,12 @@ export default function App() {
                       </h3>
                       <ul className="citation-list">
                         {result.citations.map((citation) => (
-                          <CitationCard key={`${citation.marker}-${citation.chunk_id}`} citation={citation} />
+                          <CitationCard
+                            key={`${citation.marker}-${citation.chunk_id}`}
+                            citation={citation}
+                            active={activeMarker === citation.marker}
+                            onHover={setActiveMarker}
+                          />
                         ))}
                       </ul>
                     </>
@@ -901,7 +1026,12 @@ export default function App() {
         )}
 
         {tab === 'about' && (
-          <section className="about">
+          <section
+            className="about"
+            role="tabpanel"
+            id="panel-about"
+            aria-labelledby="tab-about"
+          >
             <h2>How Sourceline answers</h2>
             <ol className="pipeline">
               <li>

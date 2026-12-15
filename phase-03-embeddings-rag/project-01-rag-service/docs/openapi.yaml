@@ -1170,7 +1170,7 @@ components:
 
     DocumentDetail:
       type: object
-      required: [doc_id, title, doc_type, content_hash, word_count, indexed_at, chunks]
+      required: [doc_id, title, doc_type, chunk_count, chunks]
       properties:
         doc_id:
           type: string
@@ -1182,15 +1182,8 @@ components:
           type: [integer, "null"]
         doc_type:
           $ref: "#/components/schemas/DocType"
-        content_hash:
-          type: string
-        word_count:
+        chunk_count:
           type: integer
-        indexed_at:
-          type: string
-          format: date-time
-        source_url:
-          type: [string, "null"]
         chunks:
           type: array
           items:
@@ -1198,22 +1191,23 @@ components:
 
     ChunkSummary:
       type: object
-      required: [chunk_id, heading, lines, token_count, ordinal]
+      required: [chunk_id, chunk_key, ordinal, heading_path, start_line, end_line, content]
       properties:
         chunk_id:
           type: string
-        heading:
+        chunk_key:
           type: string
-        lines:
-          type: array
-          minItems: 2
-          maxItems: 2
-          items:
-            type: integer
-        token_count:
-          type: integer
         ordinal:
           type: integer
+        heading_path:
+          type: string
+        start_line:
+          type: integer
+        end_line:
+          type: integer
+        content:
+          type: string
+          description: The exact indexed slice, bounded by the chunker's maximum size.
 
     CitationDetail:
       type: object

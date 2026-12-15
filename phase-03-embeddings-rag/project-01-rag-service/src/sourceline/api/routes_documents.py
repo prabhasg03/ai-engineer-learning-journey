@@ -69,6 +69,9 @@ def document_detail(
                 "heading_path": c["heading_path"],
                 "start_line": c["start_line"],
                 "end_line": c["end_line"],
+                # The chunk body is what retrieval and citations quote, so the UI can
+                # preview exactly the indexed text instead of guessing from line spans.
+                "content": c["content"],
             }
             for c in chunks
         ],
