@@ -12,7 +12,12 @@ from types import SimpleNamespace
 import pytest
 
 from sourceline.config import Settings
-from sourceline.domain.pdf import build_markdown, build_uploaded_document, extract_pdf
+from sourceline.domain.pdf import (
+    _clean_page,
+    build_markdown,
+    build_uploaded_document,
+    extract_pdf,
+)
 from sourceline.errors import (
     IndexProfileMismatchError,
     LockAcquisitionError,
@@ -95,6 +100,83 @@ def test_build_markdown_has_title_and_page_sections() -> None:
     assert markdown.startswith("# Doc\n")
     assert "## Page 1\n\nfirst page" in markdown
     assert "## Page 2\n\nsecond page" in markdown
+
+
+def test_clean_page_repairs_replacement_glyphs_and_hyphenation() -> None:
+    page = (
+        "Professional Summary\n"
+        "REST APIs, microser-\n"
+        "vices and authenti-\n"
+        "cation.\n"
+        "Aug 2025 \ufffd Present\n"
+        "\ufffd Bullet one\n"
+        "\u2022 Bullet two\n"
+        "Developer \ufffd Associate\n"
+    )
+    cleaned = _clean_page(page)
+
+    assert "\ufffd" not in cleaned
+    assert "microservices" in cleaned
+    assert "authentication" in cleaned
+    assert "Aug 2025 \u2013 Present" in cleaned
+    assert "- Bullet one" in cleaned
+    assert "- Bullet two" in cleaned
+    assert "Developer \u2013 Associate" in cleaned
+
+
+def test_clean_page_labels_contact_lines_without_touching_project_links() -> None:
+    page = (
+        "Ada Lovelace\n"
+        "ada@example.com | linkedin.com/in/ada | github.com/ada\n"
+        "Kotlin, Firebase Authentication github.com/ada/android-app\n"
+    )
+    cleaned = _clean_page(page)
+
+    assert "Contact: ada@example.com | linkedin.com/in/ada | github.com/ada" in cleaned
+    assert "Contact: Kotlin" not in cleaned
+    assert "github.com/ada/android-app" in cleaned
+
+
+def test_build_markdown_promotes_known_headings_to_sections() -> None:
+    markdown = build_markdown(
+        "Resume",
+        (
+            "Ada Lovelace\nComputing Pioneer\nProfessional Summary\nBackend engineer.\n"
+            "Technical Skills\nJava, SQL",
+            "Certifications\nAWS Certified\n",
+        ),
+    )
+
+    assert "## Page 1\n\nAda Lovelace" in markdown
+    assert "## Page 1 \u2014 Professional Summary\n\nBackend engineer." in markdown
+    assert "## Page 1 \u2014 Technical Skills\n\nJava, SQL" in markdown
+    assert "## Page 2 \u2014 Certifications\n\nAWS Certified" in markdown
+
+
+def test_build_markdown_marks_a_continued_section_across_pages() -> None:
+    markdown = build_markdown("Report", ("Introduction\nText one.", "More text two."))
+    assert "## Page 2 \u2014 Introduction (continued)\n\nMore text two." in markdown
+
+
+def test_build_markdown_keeps_a_footer_contact_out_of_the_previous_section() -> None:
+    markdown = build_markdown(
+        "Resume",
+        (
+            "Certifications\nAWS Certified",
+            "Certifications\nAWS Certified\n"
+            "Contact: ada@example.com | github.com/ada",
+        ),
+    )
+
+    assert "## Page 2 \u2014 Certifications\n\nAWS Certified" in markdown
+    assert "## Page 2\n\nContact: ada@example.com" in markdown
+
+
+def test_build_markdown_keeps_label_lines_as_body() -> None:
+    markdown = build_markdown(
+        "Doc", ("Publication: Peer-reviewed and published by IEEE.\nSummary: short.",)
+    )
+    assert markdown.count("## ") == 1
 
 
 def test_build_uploaded_document_is_prefixed_and_content_addressed() -> None:

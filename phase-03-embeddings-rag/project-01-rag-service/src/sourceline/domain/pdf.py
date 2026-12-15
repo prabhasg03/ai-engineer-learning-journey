@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import io
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from pypdf import PdfReader
@@ -32,6 +33,209 @@ _MULTI_BLANK_RE = re.compile(r"\n{3,}")
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 _FILENAME_SAFE_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
+# pypdf maps glyphs it cannot decode (bullet points, en dashes) to U+FFFD. Repair the
+# common contexts instead of indexing replacement characters.
+_REPLACEMENT_IN_WORD_RE = re.compile(r"(?<=[A-Za-z0-9])\ufffd(?=[A-Za-z0-9])")
+_REPLACEMENT_BULLET_RE = re.compile(r"(?m)^(?P<indent>[ \t]*)\ufffd[ \t]*")
+_REPLACEMENT_DASH_RE = re.compile(r"[ \t]*\ufffd[ \t]*")
+_BULLET_LINE_RE = re.compile(
+    r"(?m)^(?P<indent>[ \t]*)[\u2022\u25aa\u25cf\u25e6\u2043\u00b7]\s*"
+)
+_HYPHEN_BREAK_RE = re.compile(r"(?<=[A-Za-z])-[ \t]*\n[ \t]*(?=[a-z])")
+
+# Section headings we recognise inside uploaded PDFs. Matching is exact (after stripping
+# numbering and trailing colons) so a plain sentence that merely starts with "Summary"
+# is not promoted to a heading. Values are the canonical labels used in H2 headings.
+SECTION_HEADINGS: dict[str, str] = {
+    # Resumes and CVs
+    "professional summary": "Professional Summary",
+    "summary": "Professional Summary",
+    "profile": "Profile",
+    "professional profile": "Professional Summary",
+    "objective": "Objective",
+    "career objective": "Objective",
+    "technical skills": "Technical Skills",
+    "technical expertise": "Technical Skills",
+    "core skills": "Technical Skills",
+    "core competencies": "Technical Skills",
+    "skills": "Technical Skills",
+    "professional experience": "Professional Experience",
+    "work experience": "Professional Experience",
+    "employment history": "Professional Experience",
+    "experience": "Professional Experience",
+    "education": "Education",
+    "educational background": "Education",
+    "academic background": "Education",
+    "projects": "Projects",
+    "academic projects": "Projects",
+    "personal projects": "Projects",
+    "publication": "Publication",
+    "publications": "Publication",
+    "research": "Research",
+    "certifications": "Certifications",
+    "certification": "Certifications",
+    "certificates": "Certifications",
+    "licenses & certifications": "Certifications",
+    "awards": "Awards",
+    "achievements": "Achievements",
+    "honors": "Awards",
+    "languages": "Languages",
+    "interests": "Interests",
+    "activities": "Activities",
+    "extracurricular activities": "Activities",
+    "volunteer experience": "Volunteer Experience",
+    "contact": "Contact",
+    # Reports and general documents
+    "introduction": "Introduction",
+    "background": "Background",
+    "overview": "Overview",
+    "architecture": "Architecture",
+    "implementation": "Implementation",
+    "methods": "Methods",
+    "methodology": "Methodology",
+    "approach": "Approach",
+    "design": "Design",
+    "results": "Results",
+    "evaluation": "Evaluation",
+    "discussion": "Discussion",
+    "conclusion": "Conclusion",
+    "conclusions": "Conclusion",
+    "limitations": "Limitations",
+    "future work": "Future Work",
+    "related work": "Related Work",
+    "references": "References",
+    "bibliography": "Bibliography",
+    "appendix": "Appendix",
+    "glossary": "Glossary",
+    "faq": "FAQ",
+    "frequently asked questions": "FAQ",
+    "changelog": "Changelog",
+    "installation": "Installation",
+    "usage": "Usage",
+    "configuration": "Configuration",
+    "examples": "Examples",
+    "troubleshooting": "Troubleshooting",
+    "acknowledgements": "Acknowledgements",
+    "acknowledgments": "Acknowledgements",
+}
+
+_NUMBER_PREFIX_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)*[.)]?|[IVXLC]+[.)])\s+", re.IGNORECASE
+)
+_TRAILING_COLON_RE = re.compile(r"[:\s]+$")
+_TERMINAL_PUNCTUATION = (".", "!", "?", ",", ";", ":")
+_CONTACT_LINE_RE = re.compile(
+    r"(?:[\w.+-]+@[\w-]+\.[\w.]+)"
+    r"|(?:https?://|www\.)"
+    r"|(?:\blinkedin\.com/|\bgithub\.com/|\bgitlab\.com/)"
+    r"|(?:\+?\d[\d ()-]{7,}\d)",
+    re.IGNORECASE,
+)
+
+
+def _repair_text(text: str) -> str:
+    """Normalise a page before line cleaning.
+
+    * NFKC folds ligatures and compatibility characters.
+    * U+FFFD in the middle of a word becomes a hyphen; U+FFFD at the start of a line
+      becomes a bullet; any remaining U+FFFD becomes an en dash (dates, role titles).
+    * No-break hyphens are folded to plain hyphens.
+    """
+    text = unicodedata.normalize("NFKC", text)
+    text = text.replace("\u2010", "-").replace("\u2011", "-")
+    text = _REPLACEMENT_IN_WORD_RE.sub("-", text)
+    text = _REPLACEMENT_BULLET_RE.sub(r"\g<indent>- ", text)
+    text = _REPLACEMENT_DASH_RE.sub(" \u2013 ", text)
+    text = _BULLET_LINE_RE.sub(r"\g<indent>- ", text)
+    return text
+
+
+def _label_contact_line(line: str) -> str:
+    """Prefix short contact/URL lines so they are retrievable and readable.
+
+    A resume's contact block is a bare list of handles. Without the word
+    "contact" none of those tokens match a natural question, so the line is
+    unreachable for a lexical retriever. The prefix only changes presentation;
+    the addresses themselves are untouched. Lines that merely *mention* a URL
+    (for example a project's GitHub link) are left alone.
+    """
+    if not line or len(line.split()) > 8:
+        return line
+    if line.lower().startswith("contact"):
+        return line
+    if _section_label(line) is not None:
+        return line
+    tokens = [token for token in line.split() if token not in {"|", "-", "\u2022"}]
+    if not tokens:
+        return line
+    contact_tokens = sum(1 for token in tokens if _CONTACT_LINE_RE.search(token))
+    if contact_tokens and (contact_tokens >= 2 or contact_tokens == len(tokens)):
+        return f"Contact: {line}"
+    return line
+
+
+def _clean_page(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _repair_text(text)
+    text = _CONTROL_RE.sub(" ", text)
+    lines = [_MULTI_SPACE_RE.sub(" ", line).strip() for line in text.split("\n")]
+    lines = [_label_contact_line(line) for line in lines]
+    text = "\n".join(lines)
+    # Join words that a PDF line break split after a hyphen ("microser-\nvices").
+    text = _HYPHEN_BREAK_RE.sub("", text)
+    return _MULTI_BLANK_RE.sub("\n\n", text).strip()
+
+
+def _section_label(line: str) -> str | None:
+    """Return the canonical section label for a heading-looking line, else ``None``."""
+    candidate = line.strip()
+    if not candidate or len(candidate) > 60:
+        return None
+    candidate = _NUMBER_PREFIX_RE.sub("", candidate)
+    candidate = _TRAILING_COLON_RE.sub("", candidate)
+    if not candidate or candidate.endswith(_TERMINAL_PUNCTUATION):
+        return None
+    key = _MULTI_SPACE_RE.sub(" ", candidate).lower().strip()
+    if len(key.split()) > 5:
+        return None
+    return SECTION_HEADINGS.get(key)
+
+
+def _page_sections(page: str) -> tuple[list[tuple[str | None, list[str]]], str | None]:
+    """Split one page into ``(label, lines)`` segments and the last heading seen.
+
+    The first segment has ``label=None`` when the page starts with body text (a
+    continuation of the previous page's section, or front matter).
+    """
+    sections: list[tuple[str | None, list[str]]] = []
+    label: str | None = None
+    body: list[str] = []
+    last_label: str | None = None
+    for raw in page.split("\n"):
+        if raw.strip().lower().startswith("contact:"):
+            # A contact block at the top or bottom of a page belongs to the page, not
+            # to whichever section happens to precede it. Closing the section keeps a
+            # footer from being cited as "Certifications" or "Projects".
+            if label is not None:
+                if any(line.strip() for line in body):
+                    sections.append((label, body))
+                label = None
+                body = []
+            body.append(raw)
+            continue
+        detected = _section_label(raw)
+        if detected is not None:
+            if any(line.strip() for line in body):
+                sections.append((label, body))
+            label = detected
+            body = []
+            last_label = detected
+            continue
+        body.append(raw)
+    if any(line.strip() for line in body):
+        sections.append((label, body))
+    return sections, last_label
+
 
 @dataclass(frozen=True, slots=True)
 class ExtractedPdf:
@@ -44,14 +248,6 @@ class ExtractedPdf:
     @property
     def page_count(self) -> int:
         return len(self.pages)
-
-
-def _clean_page(text: str) -> str:
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = _CONTROL_RE.sub(" ", text)
-    lines = [_MULTI_SPACE_RE.sub(" ", line).strip() for line in text.split("\n")]
-    text = "\n".join(lines)
-    return _MULTI_BLANK_RE.sub("\n\n", text).strip()
 
 
 def _safe_filename(filename: str | None) -> str:
@@ -153,18 +349,35 @@ def extract_pdf(
 
 
 def build_markdown(title: str, pages: tuple[str, ...]) -> str:
-    """Turn extracted pages into Markdown with one H2 section per page.
+    """Turn extracted pages into section-aware Markdown.
 
-    The H2 boundaries give the existing chunker natural section breaks and a citation
-    heading (``Title > Page N``). Blank pages are kept as headings so citations still
-    line up with page numbers.
+    Each recognised section becomes an H2 (``## Page 2 — Certifications``) so the
+    chunker produces focused chunks and citations name the section they came from. A
+    page that starts mid-section continues the previous page's label
+    (``## Page 2 — Projects (continued)``); pages without headings keep ``## Page N``.
     """
     lines: list[str] = [f"# {title}", ""]
+    last_label: str | None = None
     for number, page in enumerate(pages, start=1):
-        lines.extend([f"## Page {number}", ""])
-        if page:
-            lines.extend(page.split("\n"))
-        lines.append("")
+        sections, page_last = _page_sections(page)
+        if not sections:
+            # Blank page: keep the heading so citations still line up with page numbers.
+            lines.extend([f"## Page {number}", ""])
+            continue
+        for index, (label, body) in enumerate(sections):
+            body_lines = [line for line in body if line.strip()]
+            if label is None:
+                if index == 0 and last_label is not None:
+                    heading = f"## Page {number} — {last_label} (continued)"
+                else:
+                    heading = f"## Page {number}"
+            else:
+                heading = f"## Page {number} — {label}"
+            lines.extend([heading, ""])
+            lines.extend(body_lines)
+            lines.append("")
+        if page_last is not None:
+            last_label = page_last
     return "\n".join(lines).rstrip() + "\n"
 
 

@@ -68,6 +68,28 @@ document hash changes (title is part of content), but chunk identity is based on
 content, so a title-only edit re-embeds only chunks whose heading path includes the H1. That is
 acceptable; the profile is not invalidated.
 
+### 1.3 Uploaded PDFs
+
+`POST /v1/uploads` uses the same chunker, embedding profile, and tables as the corpus, but the
+document is built from PDF text rather than a repository file. The raw bytes are hashed for the
+doc-id and then discarded; only extracted Markdown is stored.
+
+| Step | Behaviour |
+|---|---|
+| Limits | 15 MB and 150 pages by default (`SOURCELINE_MAX_UPLOAD_BYTES`, `SOURCELINE_MAX_UPLOAD_PAGES`) |
+| Text source | Selectable text only; an image-only scan fails with `422` instead of silent OCR |
+| Glyph repair | NFKC normalisation; U+FFFD becomes a hyphen inside a word, a bullet at line start, or an en dash elsewhere |
+| Bullets | U+2022/U+25AA/U+25CF/U+25E6/U+2043/U+00B7 line markers become `- ` |
+| Wrapping | `word-\nbreak` becomes `wordbreak`; soft line wraps are left for the chunker |
+| Contact lines | Short lines made mostly of emails/URLs get a `Contact: ` prefix so a lexical retriever can reach them; project lines that merely contain a link are untouched |
+| Sections | Recognised headings become `## Page N — Section`; a page that starts mid-section becomes `(continued)`; unknown headings keep `## Page N` |
+| Footer blocks | A page-level contact block closes the preceding section, so it is not cited as "Certifications" or "Projects" |
+| Identity | `uploads/<sha256[:16]>-<slug>.pdf`; content hash is the SHA-256 of the generated Markdown |
+
+Because the generated Markdown is ordinary content, citations still resolve to `(doc_id, heading,
+lines)` and the same citation validator applies. Re-uploading the same bytes is a no-op for
+embeddings; an extraction change produces new content and replaces the old chunks.
+
 ---
 
 ## 2. Normalisation
