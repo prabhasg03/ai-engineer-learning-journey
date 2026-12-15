@@ -192,6 +192,23 @@ ORDER BY score DESC, c.chunk_id
 LIMIT %(candidate_k)s
 """
 
+# A summary question is not a keyword lookup: it wants the document's opening
+# sections. Fetching by position is the only deterministic way to guarantee the
+# title/summary chunk is in the prompt for a scoped overview.
+CHUNKS_OPENING_FOR_FILTER = """
+SELECT c.chunk_id, c.doc_id, c.heading_path, c.start_line, c.end_line,
+       c.token_count, c.content, c.content_hash
+FROM chunks c
+JOIN documents d USING (doc_id)
+WHERE c.profile_key = %(profile_key)s
+  AND (%(phase)s::smallint IS NULL OR d.phase = %(phase)s::smallint)
+  AND (%(topic)s::smallint IS NULL OR d.topic = %(topic)s::smallint)
+  AND (%(doc_type)s::text IS NULL OR d.doc_type = %(doc_type)s::text)
+  AND (%(path_prefix)s::text IS NULL OR c.doc_id LIKE %(path_prefix)s::text || '%%')
+ORDER BY c.doc_id, c.ordinal
+LIMIT %(limit)s
+"""
+
 # ---------------------------------------------------------------------------
 # Index state
 # ---------------------------------------------------------------------------
@@ -345,6 +362,7 @@ __all__ = [
     "CHUNK_COUNT",
     "CHUNK_EMBEDDING_FOR_QUERY_FILTER",
     "LEXICAL_FALLBACK",
+    "CHUNKS_OPENING_FOR_FILTER",
     "INDEX_STATE_ROW",
     "INDEX_STATE_UPSERT",
     "INGEST_RUN_INSERT",

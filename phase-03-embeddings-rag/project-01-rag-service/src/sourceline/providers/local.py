@@ -74,6 +74,24 @@ _CURRENT_QUESTION_RE = re.compile(
 _CURRENT_EVIDENCE_RE = re.compile(
     r"\b(?:present|current|currently|now|ongoing)\b", re.IGNORECASE
 )
+_SUMMARY_QUESTION_RE = re.compile(
+    r"\bsummar\w*|\boverview\b|\bhigh[- ]level\b"
+    r"|\bwhat(?:'s| is) (?:this|the) (?:document|resume|pdf|upload)(?: about)?\b"
+    r"|\bdescribe (?:the|this) (?:document|resume|pdf|upload)\b",
+    re.IGNORECASE,
+)
+_SUMMARY_HEADING_RE = re.compile(
+    r"\b(?:summary|objective|profile|about|overview)\b", re.IGNORECASE
+)
+_EXPERIENCE_QUESTION_RE = re.compile(
+    r"\b(?:compan(?:y|ies)|employers?|work(?:ed|ing)?|experience|jobs?|roles?"
+    r"|positions?|career|history|tenure|when)\b",
+    re.IGNORECASE,
+)
+_DATE_RANGE_ANY_RE = re.compile(
+    rf"{_DATE_SEGMENT}\s*[\u2013\u2014-]\s*(?:Present|{_DATE_SEGMENT})",
+    re.IGNORECASE,
+)
 
 # Deliberately small: enough to remove the worst noise without an NLP dependency.
 STOPWORDS = frozenset(
@@ -120,7 +138,11 @@ _QUERY_EXPANSIONS: dict[str, tuple[str, ...]] = {
     "framework": ("technology", "tools", "stacks", "libraries"),
     "skill": ("language", "languages", "frameworks", "tools", "technology", "databases", "expertise"),
     "experience": ("work", "role", "intern", "employment", "company"),
-    "company": ("employer", "organization", "firm"),
+    "company": (
+        "employer", "organization", "firm", "experience", "employment", "work",
+        "professional",
+    ),
+    "work": ("experience", "employment", "role", "company", "professional", "job"),
     "intern": ("internship", "experience"),
     "university": ("college", "institute", "education"),
     "cloud": ("aws", "gcp", "azure", "infrastructure"),
@@ -136,6 +158,29 @@ def _expand_query(terms: list[str]) -> set[str]:
         for phrase in _QUERY_EXPANSIONS.get(term, ()):
             expanded.update(content_terms(phrase))
     return expanded - base
+
+
+def expand_query_for_embedding(question: str) -> str:
+    """Append thesaurus terms so the lexical embedder sees the same vocabulary.
+
+    The local embedder is a bag of hashed terms, so a synonym the thesaurus already
+    understands ("company" -> "experience") should also influence retrieval, not only
+    the extractive answerer. A summary question additionally points at the section
+    that usually holds the overview. Returns the question unchanged when nothing
+    expands.
+    """
+    extra = _expand_query(content_terms(question))
+    if is_summary_question(question):
+        extra |= {"summary", "profile", "overview"}
+    ordered = sorted(extra)
+    if not ordered:
+        return question
+    return f"{question} {' '.join(ordered)}"
+
+
+def is_summary_question(question: str) -> bool:
+    """True when the question asks for an overview rather than a specific fact."""
+    return bool(_SUMMARY_QUESTION_RE.search(question))
 
 
 def _stem(token: str) -> str:
@@ -370,6 +415,11 @@ def synthesise_extractive_answer(
     if not blocks:
         return _abstain("insufficient_evidence")
 
+    if is_summary_question(question):
+        summary = _summary_selection(blocks, max_sentences=max_sentences)
+        if summary:
+            return _render_answer(summary, max_words=max_words)
+
     query_terms = content_terms(question)
     query_set = set(query_terms)
     query_phrase = " ".join(query_terms)
@@ -379,6 +429,7 @@ def synthesise_extractive_answer(
     match_terms = query_set | expanded_terms
     query_bigrams = set(zip(query_terms, query_terms[1:], strict=False))
     current_intent = bool(_CURRENT_QUESTION_RE.search(question))
+    experience_intent = bool(_EXPERIENCE_QUESTION_RE.search(question))
 
     candidates: list[tuple[float, int, int, str]] = []
     for order, block in enumerate(blocks):
@@ -387,12 +438,19 @@ def synthesise_extractive_answer(
         block_terms = set(content_terms(cleaned))
         heading_overlap = query_set & heading_terms
         heading_extra = expanded_terms & heading_terms
-        heading_score = 2.0 * len(heading_overlap) + len(heading_extra)
+        heading_signal = len(heading_overlap) + len(heading_extra)
+        heading_score = 2.0 * len(heading_overlap) + 1.5 * len(heading_extra)
         # Reward sections that cover several facets of the question at once. A
         # skills section that mentions languages, backend, and tools is a better
         # answer source than a title that happens to repeat one query word.
         block_score = 0.5 * min(len(match_terms & block_terms), 4)
         experience_block = bool(_EXPERIENCE_HEADING_RE.search(block.get("heading", "")))
+        # "Which companies has he worked for and when?" names no token that appears
+        # verbatim in a resume. Once the heading itself is the match (Professional
+        # Experience), the dated entry lines are the evidence even without a keyword.
+        structural_match = experience_intent and (
+            experience_block or heading_signal >= 1
+        )
         for sentence in _evidence_units(cleaned):
             sentence = _sanitise_sentence(sentence)
             words = sentence.split()
@@ -410,7 +468,7 @@ def synthesise_extractive_answer(
             sentence_set = set(sentence_terms)
             overlap = query_set & sentence_set
             extra = expanded_terms & sentence_set
-            if len(overlap) + len(extra) < minimum_overlap:
+            if len(overlap) + len(extra) < minimum_overlap and not structural_match:
                 continue
             score = float(len(overlap)) + 0.75 * len(extra)
             if query_phrase and query_phrase in " ".join(sentence_terms):
@@ -423,6 +481,12 @@ def synthesise_extractive_answer(
             # Prefer focused sentences: the same overlap in fewer words is stronger.
             score += 0.75 * len(overlap) / math.sqrt(max(1, len(sentence_set)))
             score += heading_score + block_score
+            if structural_match and not overlap and not extra:
+                # Heading-only evidence: keep it below a direct keyword match, but
+                # let dated entries answer "when" and "which companies" directly.
+                score += 0.25
+                if _DATE_RANGE_ANY_RE.search(sentence):
+                    score += 0.75
             if _LABEL_LINE_RE.match(sentence):
                 # "Backend: ..." style attribute lines answer "which" questions well.
                 score += 0.75
@@ -462,7 +526,60 @@ def synthesise_extractive_answer(
 
     if not chosen:
         return _abstain("insufficient_evidence")
+    return _render_answer(chosen, max_words=max_words)
 
+
+def _summary_selection(
+    blocks: list[dict[str, Any]], *, max_sentences: int
+) -> list[tuple[int, str]]:
+    """Pick one representative line per leading chunk for a summary question.
+
+    A summary does not name tokens that appear verbatim, so keyword overlap cannot
+    choose the evidence. Breadth is the useful signal: prefer the chunk with a
+    Summary/Profile heading, then the highest-ranked chunks, and take their first
+    substantial line. One line per chunk keeps the summary from quoting a single row.
+    """
+    ranked: list[tuple[float, int, int, int, str]] = []
+    for order, block in enumerate(blocks):
+        heading = block.get("heading", "")
+        summary_block = bool(_SUMMARY_HEADING_RE.search(heading))
+        units: list[str] = []
+        for sentence in _evidence_units(_clean_evidence(block["content"])):
+            sentence = _sanitise_sentence(sentence)
+            words = sentence.split()
+            if len(words) < 6 or len(words) > 90 or _is_contact_line(sentence):
+                continue
+            units.append(sentence)
+            if len(units) >= 3:
+                break
+        if not units:
+            continue
+        # The most substantial line represents the chunk; a comma-only stack line
+        # often loses to the prose sentence beside it.
+        unit_index = max(
+            range(len(units)), key=lambda index: (len(units[index].split()), -index)
+        )
+        sentence = units[unit_index]
+        score = 3.0 if summary_block else 0.0
+        score += 1.5 / (1 + order)
+        # Prefer a line with a little substance over a four-word label.
+        score += min(len(sentence.split()), 30) / 60.0
+        ranked.append((score, block["marker"], order, unit_index, sentence))
+    ranked.sort(key=lambda item: (-item[0], item[1], item[2], item[3]))
+
+    chosen: list[tuple[int, str]] = []
+    used_markers: set[int] = set()
+    for _score, marker, _order, _unit_index, sentence in ranked:
+        if marker in used_markers:
+            continue
+        used_markers.add(marker)
+        chosen.append((marker, sentence))
+        if len(chosen) >= max_sentences:
+            break
+    return chosen
+
+
+def _render_answer(chosen: list[tuple[int, str]], *, max_words: int) -> dict[str, Any]:
     parts: list[str] = []
     emitted: list[int] = []
     words_used = 0

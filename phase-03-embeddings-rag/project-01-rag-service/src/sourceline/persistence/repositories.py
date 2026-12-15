@@ -9,14 +9,11 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
-from uuid import uuid4
 
-import psycopg
 from psycopg.types.json import Jsonb
 
-from sourceline.errors import PersistenceError
-from sourceline.persistence.pool import pooled_connection
 from sourceline.persistence import sql
+from sourceline.persistence.pool import pooled_connection
 
 
 def _now_utc() -> datetime:
@@ -119,6 +116,31 @@ class ChunkRepository:
     def by_doc(self, doc_id: str) -> list[dict[str, Any]]:
         with pooled_connection(self._pool) as connection:
             cursor = connection.execute(sql.CHUNKS_BY_DOC, {"doc_id": doc_id})
+            return [_row_to_dict(cursor, row) for row in cursor.fetchall()]
+
+    def opening_for_filter(
+        self,
+        profile_key: str,
+        *,
+        phase: int | None = None,
+        topic: int | None = None,
+        doc_type: str | None = None,
+        path_prefix: str | None = None,
+        limit: int = 3,
+    ) -> list[dict[str, Any]]:
+        """First chunks of the filtered documents, in document order."""
+        with pooled_connection(self._pool) as connection:
+            cursor = connection.execute(
+                sql.CHUNKS_OPENING_FOR_FILTER,
+                {
+                    "profile_key": profile_key,
+                    "phase": phase,
+                    "topic": topic,
+                    "doc_type": doc_type,
+                    "path_prefix": path_prefix,
+                    "limit": limit,
+                },
+            )
             return [_row_to_dict(cursor, row) for row in cursor.fetchall()]
 
     def delete_stale(self, doc_id: str, keep_chunk_ids: Sequence[str]) -> int:

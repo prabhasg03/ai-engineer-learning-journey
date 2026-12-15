@@ -29,8 +29,6 @@ from sourceline.domain.abstention import (
     NO_CANDIDATES,
     TOP_SCORE_BELOW_FLOOR,
     UNGROUND_ANSWER,
-    pre_abstain,
-    post_abstain,
 )
 from sourceline.domain.citations import validate_citations
 from sourceline.domain.prompt import (
@@ -58,7 +56,11 @@ from sourceline.persistence.repositories import (
     QueryLogRepository,
 )
 from sourceline.providers import build_chat_provider, build_embedding_provider
-from sourceline.providers.local import synthesise_extractive_answer
+from sourceline.providers.local import (
+    expand_query_for_embedding,
+    is_summary_question,
+    synthesise_extractive_answer,
+)
 from sourceline.resilience import (
     CircuitBreaker,
     RetryExhaustedError,
@@ -161,11 +163,15 @@ class QueryService:
 
         question, resolved_filters = self._validate(question, filters)
         cursor = mark("validate", started)
+        summary_intent = is_summary_question(question)
 
         profile_key, index_info = self._resolve_profile()
         cursor = mark("index", cursor)
 
-        vector, degraded = self._embed_query_or_lexical(question)
+        vector, degraded = self._embed_query_or_lexical(
+            question,
+            expand_query_for_embedding(question) if summary_intent else None,
+        )
         cursor = mark("embed", cursor)
 
         retrieved = self._retrieve(
@@ -221,6 +227,25 @@ class QueryService:
                 top_score=None,
             )
         if not above_floor:
+            # A lexical embedder can miss a synonym ("company" vs "experience").
+            # Retry once with the thesaurus terms; if that still misses the floor,
+            # the refusal below stands.
+            rescued = self._retrieve_with_expanded_query(
+                question, profile_key, resolved_filters, degraded
+            )
+            if rescued:
+                retrieved = rescued
+                above_floor = rescued
+                dropped = []
+        # A scoped overview wants the document's opening sections; similarity alone
+        # can rank them below the floor because a title/contact block shares no terms
+        # with "summarize". These chunks are evidence, not score-floor candidates.
+        opening: list[RetrievedChunk] = []
+        if summary_intent and resolved_filters.get("path_prefix"):
+            opening = self._opening_chunks(profile_key, resolved_filters, limit=3)
+            if not above_floor and opening:
+                above_floor = list(opening)
+        if not above_floor:
             closest = self._closest_sources(retrieved)
             debug = AssemblyDebug(
                 retrieved=_debug_rows(retrieved),
@@ -265,6 +290,12 @@ class QueryService:
                 }
             )
         selected = ranked[:limit]
+        if opening:
+            opening_ids = {chunk.chunk_id for chunk in opening}
+            selected = opening + [
+                chunk for chunk in ranked if chunk.chunk_id not in opening_ids
+            ]
+            selected = selected[:limit]
         cursor = mark("rank", cursor)
 
         if not selected:
@@ -596,10 +627,10 @@ class QueryService:
         return vector
 
     def _embed_query_or_lexical(
-        self, question: str
+        self, question: str, embed_text: str | None = None
     ) -> tuple[list[float] | None, dict[str, Any] | None]:
         try:
-            return self._embed_query(question), None
+            return self._embed_query(embed_text or question), None
         except (RetryExhaustedError, ValidationError) as exc:
             if self.settings.LEXICAL_FALLBACK:
                 LOGGER.warning("embedding unavailable; lexical fallback: %s", exc)
@@ -620,6 +651,58 @@ class QueryService:
         if vector is None:
             return self._retrieve_lexical(question, profile_key, filters)
         return self._retrieve_dense(vector, profile_key, filters)
+
+    def _retrieve_with_expanded_query(
+        self,
+        question: str,
+        profile_key: str,
+        filters: dict[str, Any] | None,
+        degraded: dict[str, Any] | None,
+    ) -> list[RetrievedChunk]:
+        """Second dense pass with thesaurus terms when the first pass misses the floor.
+
+        Only runs when the first pass used the embedding provider and produced nothing
+        above the score floor; a lexical-mode request has no vector to expand.
+        """
+        if degraded is not None:
+            return []
+        expanded = expand_query_for_embedding(question)
+        if expanded == question:
+            return []
+        try:
+            vector = self._embed_query(expanded)
+        except (RetryExhaustedError, ValidationError):
+            return []
+        retried = self._retrieve_dense(vector, profile_key, filters)
+        floor = self.settings.effective_score_floor
+        return [chunk for chunk in retried if chunk.score >= floor]
+
+    def _opening_chunks(
+        self, profile_key: str, filters: dict[str, Any], *, limit: int
+    ) -> list[RetrievedChunk]:
+        """The first chunks of the scoped documents, used by overview questions."""
+        rows = ChunkRepository(self._pool).opening_for_filter(
+            profile_key,
+            phase=filters.get("phase"),
+            topic=filters.get("topic"),
+            doc_type=filters.get("doc_type"),
+            path_prefix=filters.get("path_prefix"),
+            limit=limit,
+        )
+        return [
+            RetrievedChunk(
+                chunk_id=str(row["chunk_id"]),
+                doc_id=str(row["doc_id"]),
+                heading_path=str(row["heading_path"]),
+                start_line=int(row["start_line"]),
+                end_line=int(row["end_line"]),
+                content=str(row["content"]),
+                content_hash=str(row.get("content_hash") or ""),
+                token_count=int(row["token_count"]),
+                score=0.0,
+            )
+            for row in rows
+        ]
 
     def _retrieve_dense(
         self,

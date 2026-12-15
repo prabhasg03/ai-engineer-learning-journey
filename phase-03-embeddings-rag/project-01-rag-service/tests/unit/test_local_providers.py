@@ -10,6 +10,7 @@ from sourceline.providers.local import (
     LocalEmbeddingProvider,
     content_terms,
     embed_text,
+    expand_query_for_embedding,
     synthesise_extractive_answer,
 )
 
@@ -151,6 +152,67 @@ def test_extractive_answer_uses_section_heading_for_certifications():
     assert result["abstained"] is False
     assert result["used_markers"] == [2]
     assert "AWS Certified" in result["answer"]
+
+
+def test_expand_query_for_embedding_adds_thesaurus_terms():
+    expanded = expand_query_for_embedding("Which companies has he worked for?")
+    assert "experience" in expanded
+    assert expanded.startswith("Which companies has he worked for?")
+    assert expand_query_for_embedding("What is the airspeed of a swallow?") == (
+        "What is the airspeed of a swallow?"
+    )
+
+
+def test_summary_expansion_points_at_overview_sections():
+    expanded = expand_query_for_embedding("Summarize the resume in three bullet points.")
+    assert "summary" in expanded
+    assert "profile" in expanded
+    assert "overview" in expanded
+
+
+def test_summary_question_uses_breadth_not_keyword_overlap():
+    message = (
+        "<context>\n\n"
+        "[1] Resume — uploads/r.pdf (lines 1-6) > Resume > Page 1 — Professional Summary\n"
+        "<evidence>\n"
+        "Software Consultant with experience in backend and full-stack development.\n"
+        "</evidence>\n\n"
+        "[2] Resume — uploads/r.pdf (lines 7-12) > Resume > Page 1 — Technical Skills\n"
+        "<evidence>\n"
+        "Backend: Java, Spring Boot, REST APIs, JWT, and Microservices.\n"
+        "</evidence>\n\n"
+        "[3] Resume — uploads/r.pdf (lines 20-24) > Resume > Page 1 — Education\n"
+        "<evidence>\n"
+        "B.Tech in Artificial Intelligence and Machine Learning with a CGPA of 8.4/10.\n"
+        "</evidence>\n"
+        "</context>\n\n"
+        "<question>\nSummarize the resume in three bullet points.\n</question>"
+    )
+    result = synthesise_extractive_answer(message)
+
+    assert result["abstained"] is False
+    assert "Software Consultant" in result["answer"]
+    assert len(result["used_markers"]) >= 2
+
+
+def test_company_and_date_question_answers_from_experience_heading():
+    message = (
+        "<context>\n\n"
+        "[1] Resume — uploads/r.pdf (lines 1-8) > Resume > Page 1 — Professional Experience\n"
+        "<evidence>\n"
+        "Coforge Aug 2025 – Present\n"
+        "Associate - Cloud & Infrastructure Hyderabad, Telangana, India\n"
+        "Cantilever Labs Jun 2024 – Aug 2024\n"
+        "Technical Content Developer – Intern Hyderabad, Telangana, India\n"
+        "</evidence>\n"
+        "</context>\n\n"
+        "<question>\nWhich companies has he worked for and when?\n</question>"
+    )
+    result = synthesise_extractive_answer(message)
+
+    assert result["abstained"] is False
+    assert "Coforge" in result["answer"]
+    assert "Cantilever" in result["answer"]
 
 
 def test_extractive_answer_selects_multiple_lines_from_one_marker():
