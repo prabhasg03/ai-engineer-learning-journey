@@ -226,17 +226,38 @@ class QueryService:
                 cited=[],
                 top_score=None,
             )
-        if not above_floor:
-            # A lexical embedder can miss a synonym ("company" vs "experience").
-            # Retry once with the thesaurus terms; if that still misses the floor,
-            # the refusal below stands.
+        # A lexical embedder can miss a synonym ("company" vs "experience"). Retry
+        # once with the thesaurus terms when the first pass is empty or only barely
+        # clears the floor (e.g. one weak unrelated chunk above it), and merge in
+        # whatever the expanded pass finds above the floor.
+        weak_first_pass = not above_floor or (
+            max(chunk.score for chunk in above_floor) < floor * 1.5
+        )
+        if weak_first_pass:
             rescued = self._retrieve_with_expanded_query(
                 question, profile_key, resolved_filters, degraded
             )
             if rescued:
-                retrieved = rescued
-                above_floor = rescued
-                dropped = []
+                merged: dict[str, RetrievedChunk] = {
+                    chunk.chunk_id: chunk for chunk in above_floor
+                }
+                for chunk in rescued:
+                    current = merged.get(chunk.chunk_id)
+                    if current is None or chunk.score > current.score:
+                        merged[chunk.chunk_id] = chunk
+                above_floor = sorted(
+                    merged.values(), key=lambda c: (-c.score, c.chunk_id)
+                )
+                rescued_ids = {chunk.chunk_id for chunk in above_floor}
+                dropped = [
+                    item for item in dropped if item.get("chunk_id") not in rescued_ids
+                ]
+                by_id = {chunk.chunk_id: chunk for chunk in retrieved}
+                for chunk in rescued:
+                    current = by_id.get(chunk.chunk_id)
+                    if current is None or chunk.score > current.score:
+                        by_id[chunk.chunk_id] = chunk
+                retrieved = sorted(by_id.values(), key=lambda c: (-c.score, c.chunk_id))
         # A scoped overview wants the document's opening sections; similarity alone
         # can rank them below the floor because a title/contact block shares no terms
         # with "summarize". These chunks are evidence, not score-floor candidates.
@@ -309,7 +330,9 @@ class QueryService:
                     index_info=index_info,
                     request_id=request_id,
                     degraded=degraded,
-                    debug=AssemblyDebug(retrieved=_debug_rows(retrieved), dropped=dropped),
+                    debug=AssemblyDebug(
+                        retrieved=_debug_rows(retrieved), dropped=dropped
+                    ),
                     started=started,
                 ),
                 profile_key=profile_key,
@@ -479,7 +502,9 @@ class QueryService:
             )
 
         citations = self._build_citations(evidence_blocks, index_info)
-        usage = self._usage(system_prompt, user_message, model_output.answer, packed, budget)
+        usage = self._usage(
+            system_prompt, user_message, model_output.answer, packed, budget
+        )
         timings["total"] = int((time.monotonic() - started) * 1000)
 
         result = QueryResult(
@@ -534,9 +559,7 @@ class QueryService:
         if filters:
             unknown = set(filters) - _ALLOWED_FILTERS
             if unknown:
-                raise ValidationError(
-                    f"unknown filter keys: {sorted(unknown)}"
-                )
+                raise ValidationError(f"unknown filter keys: {sorted(unknown)}")
             resolved_filters = {}
             for key, value in filters.items():
                 if value is None:
@@ -547,9 +570,7 @@ class QueryService:
                             "path_prefix must be a string <= 200 chars"
                         )
                     if ".." in value or "%" in value or "_" in value:
-                        raise ValidationError(
-                            "path_prefix must not contain .. % or _"
-                        )
+                        raise ValidationError("path_prefix must not contain .. % or _")
                     resolved_filters[key] = value
                 elif key in ("phase", "topic"):
                     try:
@@ -576,7 +597,9 @@ class QueryService:
         profile_key = str(row["profile_key"])
         status = str(row["status"])
         if status != "ready":
-            raise IndexNotReadyError(f"index is {status}; retry after ingestion completes")
+            raise IndexNotReadyError(
+                f"index is {status}; retry after ingestion completes"
+            )
         if profile_key != self.settings.PROFILE_KEY:
             raise IndexProfileMismatchError(
                 "stored index profile does not match the configured embedding profile",
@@ -1011,7 +1034,9 @@ class QueryService:
             QueryLogRepository(self._pool).insert(
                 {
                     "request_id": request_id,
-                    "question_sha256": hashlib.sha256(question.encode("utf-8")).hexdigest(),
+                    "question_sha256": hashlib.sha256(
+                        question.encode("utf-8")
+                    ).hexdigest(),
                     "question_redacted": question[:200]
                     if self.settings.LOG_QUESTIONS
                     else None,

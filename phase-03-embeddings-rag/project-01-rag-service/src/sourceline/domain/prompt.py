@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import html
 import re
+from collections.abc import Iterable
 from typing import Any
 
 from sourceline.config import Settings
@@ -25,7 +26,9 @@ Rules:
 4. Only use markers that exist in <context>. Never invent a marker.
 5. If the evidence does not answer the question, set abstained=true and state what is missing.
 6. Be concise: at most {max_words} words.
-7. Return one JSON object with: answer (string), abstained (boolean),
+7. Write every answer as complete, natural-language sentences. Do not return fragments,
+   labels, lists, or standalone values unless the user explicitly asks for those formats.
+8. Return one JSON object with: answer (string), abstained (boolean),
    abstention_reason (string or null), used_markers (array of integers).
 """
 
