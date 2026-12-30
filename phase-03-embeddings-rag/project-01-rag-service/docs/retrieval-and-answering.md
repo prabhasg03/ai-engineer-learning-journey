@@ -45,10 +45,11 @@ those add a model call and a new failure mode without evaluation evidence. They 
   `summary`, `profile`, and `overview`. The question sent to the model is unchanged; only the
   retrieval vector is widened.
 - **One expanded-query rescue.** When the first dense pass returns nothing above the score floor,
-  retrieval retries once with the thesaurus expansion (`expand_query_for_embedding`, §7.2) before
-  abstaining. This catches synonym gaps such as *company* vs *experience* without weakening the
-  floor: the retry must still clear the same threshold. Lexical-mode requests are not retried
-  because they have no vector to expand.
+  or its best hit only barely clears it (below 1.5× the floor), retrieval retries once with the
+  thesaurus expansion (`expand_query_for_embedding`, §7.2) and merges whatever clears the floor.
+  This catches synonym gaps such as *company* vs *experience* without weakening the threshold, and
+  a single weak unrelated chunk above the floor can no longer block the rescue. Lexical-mode
+  requests are not retried because they have no vector to expand.
 
 The query embedding is not cached in v1. An exact-question cache would help a demo but hides provider
 failures and complicates invalidation; it is deliberately absent. A future cache must key on
@@ -231,7 +232,9 @@ Rules:
 4. Only use markers that exist in <context>. Never invent a marker.
 5. If the evidence does not answer the question, set abstained=true and state what is missing.
 6. Be concise: at most {max_words} words.
-7. Return one JSON object with: answer (string), abstained (boolean),
+7. Write every answer as complete, natural-language sentences. Do not return fragments,
+   labels, lists, or standalone values unless the user explicitly asks for those formats.
+8. Return one JSON object with: answer (string), abstained (boolean),
    abstention_reason (string or null), used_markers (array of integers).
 ```
 
@@ -389,7 +392,8 @@ evidence blocks:
    because "summarize" names nothing that appears verbatim. For summary/overview intent the answerer
    ranks blocks structurally: a chunk whose heading contains *summary/profile/about/overview* first,
    then retrieval order, and takes the single most substantial line from each of the leading chunks,
-   one line per chunk. That yields a short bulleted overview instead of three quotes from one row.
+   one line per chunk. That yields a short multi-sentence overview instead of three quotes from one
+   row.
 3. **Company/history questions may answer from the section heading.** Questions matching the
    company/employer/work/experience/role/career intent accept evidence from a `Professional
    Experience` block even when a line shares no sentence-level keyword. Dated entry lines
@@ -398,16 +402,28 @@ evidence blocks:
 4. Split each block into line/bullet units, then sentences; score each against the question
    using content-word overlap, heading and block facets, label-line and current-intent bonuses,
    query expansion, and query bigrams.
-5. Keep up to 3 sentences (default), append the source marker, and keep the strongest chunk
-   able to contribute several lines. A sentence from any other chunk must score within 80% of
-   the best sentence, so the answer does not trail off into an unrelated section.
-6. Run the same citation/sentence validator. Extractive text is verbatim, so it should pass.
-7. Set `degraded={"mode":"extractive","reason":"llm_unavailable"}`, `grounded=true`.
-8. If no sentence clears the overlap threshold, return the typed abstention
+5. Keep up to 3 units (default), append the source marker, and keep the strongest chunk
+   able to contribute several lines. A line from any other chunk must score within 80% of
+   the best line, so the answer does not trail off into an unrelated section.
+6. **Compose complete sentences around the selected facts.** Resume evidence is often fragments
+   (`Role | City`, `Backend: Java, Spring Boot`, `Coforge Aug 2025 – Present`), not prose.
+   Deterministic intent composers in `providers/local.py` add grammar without adding facts:
+   role/location, companies, skills, education, certifications, contact, projects, and
+   publications each render their quoted fields as a sentence (for example, "His backend stack
+   includes Java and Spring Boot [1]."). Education answers prefer the *Education* section over a
+   summary mention; broad "key projects" questions take one sentence per project across the
+   retrieved project chunks; project stacks format repository URLs as "available at ...". Pronouns
+   come from the question when it names she/he; otherwise resume-like evidence uses third person
+   and generic documents use neutral "The document ..." framing. The summary path passes its
+   selections through the same sentence framing.
+7. Run the same citation/sentence validator. Extracted facts remain verbatim inside the sentence
+   frame, so the markers still resolve to the block they came from.
+8. Set `degraded={"mode":"extractive","reason":"llm_unavailable"}`, `grounded=true`.
+9. If no line clears the overlap threshold, return the typed abstention
    (`insufficient_evidence`) instead of fabricating text.
 
-This is a fallback, not a substitute for generation. The answer is less fluent and does not
-synthesise across chunks; the label tells the reader why.
+This is a fallback, not a substitute for generation. It still quotes rather than synthesising
+across chunks; the label tells the reader why.
 
 ### 7.3 Lexical fallback (embedding unavailable)
 

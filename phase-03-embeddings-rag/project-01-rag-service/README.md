@@ -152,7 +152,8 @@ Full component, sequence, data-model, and circuit-breaker diagrams live in
 
 The demo runs **without an API key**. It uses deterministic local providers
 (`src/sourceline/providers/local.py`): a signed hashing embedder and an extractive,
-evidence-only answerer. Answers are grounded by construction and reproducible offline.
+evidence-only answerer that frames selected resume/document facts as complete sentences.
+Answers are grounded by construction and reproducible offline.
 To use a real model, set `SOURCELINE_PROVIDER_MODE=openai` and provide
 `SOURCELINE_OPENAI_API_KEY` (any OpenAI-compatible endpoint works).
 

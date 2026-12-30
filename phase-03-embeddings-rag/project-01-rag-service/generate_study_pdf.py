@@ -314,7 +314,7 @@ story.append(section_table(
     ["Stage", "What it does", "Failure mode"],
     [
         ["1. Validate", "NFKC normalize, collapse whitespace, length 3–2000 chars, allow-list filters", "422 validation_error"],
-        ["2. Embed query", "Same model/dims as ingest; overview questions add summary/profile/overview terms; one thesaurus re-embed if the first pass misses the floor", "503 upstream_unavailable or lexical fallback"],
+        ["2. Embed query", "Same model/dims as ingest; overview questions add summary/profile/overview terms; one thesaurus re-embed if the first pass misses or barely clears the floor", "503 upstream_unavailable or lexical fallback"],
         ["3. Retrieve", "HNSW cosine search with SQL filters; candidate_k=40 over-fetches; a scoped summary also fetches the document's opening chunks by position", "Empty index → 503 index_not_ready"],
         ["4. Dedupe/order/budget", "Exact + Jaccard-0.90 dedupe; sandwich ordering; token budget ≤ 6,000", "No block fits → abstain no_relevant_evidence"],
         ["5. Generate", "Structured JSON output; temperature=0; max 500 output tokens; one repair attempt", "Invalid after repair → abstain"],
@@ -338,9 +338,9 @@ story.append(section_table(
 story.append(Spacer(1, 4))
 story.append(P("Fallbacks (labelled in response):", body))
 story.append(bullets([
-    "<b>Extractive</b> (LLM unavailable): sentence selection by query overlap, heading/block facets, and thesaurus expansion; summary questions take one substantial line per leading chunk; company/experience questions may answer from the \"Professional Experience\" heading with a dated-entry bonus; markers appended; <tt>degraded={mode:extractive}</tt>.",
+    "<b>Extractive</b> (LLM unavailable): sentence selection by query overlap, heading/block facets, and thesaurus expansion; resume/document facts are framed as complete sentences by deterministic intent composers; summary questions take one substantial line per leading chunk; company/experience questions may answer from the \"Professional Experience\" heading with a dated-entry bonus; markers appended; <tt>degraded={mode:extractive}</tt>.",
     "<b>Lexical</b> (embedding unavailable): FTS <tt>ts_rank_cd</tt> fallback with separate floor; <tt>degraded={mode:lexical}</tt>.",
-    "<b>Expanded query</b> (dense miss): when no chunk clears the score floor, retry once with the thesaurus terms before abstaining; the retry must clear the same floor.",
+    "<b>Expanded query</b> (dense miss): when no chunk clears the score floor, or the best hit sits below 1.5x the floor, retry once with the thesaurus terms and merge what clears the same floor before abstaining.",
 ]))
 story.append(PageBreak())
 
@@ -500,11 +500,16 @@ story.append(P("<b>Local embedder.</b> <tt>providers/local.py</tt> normalises te
                "(<tt>0.04/0.01</tt>) when the local providers are active; an explicit <tt>SCORE_FLOOR</tt> still wins.", body))
 story.append(P("<b>Local answerer.</b> It parses the numbered <tt>&lt;evidence&gt;</tt> blocks, scores candidate lines and "
                "sentences against the question (heading and block facets, label lines, query expansion, bigrams), and "
-               "emits an extractive answer where every sentence ends with the marker of the block it came from. The "
-               "strongest chunk may contribute several lines; any other chunk must score within 80% of it, so an answer "
-               "does not trail off into unrelated projects. It abstains when nothing clears the overlap threshold. "
-               "Because the answer is copied from evidence, it is grounded by construction — the same citation validator "
-               "still runs.", body))
+               "emits an extractive answer where every sentence ends with the marker of the block it came from. Resume "
+               "fragments are framed as complete sentences by deterministic intent composers (role/location, companies, "
+               "skills, education, certifications, contact, projects, publications) that add grammar around the quoted "
+               "facts without inventing new ones. Education answers prefer the Education section over a summary mention; "
+               "broad \"key projects\" questions take one sentence per project across retrieved project chunks; project "
+               "stacks format repository URLs as \"available at ...\". Pronouns follow the question or resume-like evidence, while generic "
+               "documents use neutral \"The document ...\" framing. The strongest chunk may contribute several lines; "
+               "any other chunk must score within 80% of it, so an answer does not trail off into unrelated projects. It "
+               "abstains when nothing clears the overlap threshold. Because the facts are copied from evidence, the "
+               "answer is grounded by construction - the same citation validator still runs.", body))
 story.append(P("<b>Overview and history questions.</b> A summary names no token that appears verbatim, so keyword "
                "overlap cannot choose its evidence. Summary intent instead ranks blocks structurally (a "
                "Summary/Profile/About heading first, then retrieval order) and takes the most substantial line from "
@@ -614,9 +619,9 @@ story.append(section_table(
 story.append(Spacer(1, 4))
 story.append(P("Integration tests skip with a clear message when no database URL is configured. Unit tests use fakes; "
                "only integration tests touch PostgreSQL. The idempotency test asserts <b>zero embedding calls</b> on an "
-               "unchanged corpus — the strongest idempotency proof. Offline provider tests cover determinism, vector "
-               "normalisation, extractive citation markers, summary breadth selection, thesaurus query expansion, "
-               "and abstention on missing evidence. PDF upload tests build "
+               "unchanged corpus - the strongest idempotency proof. Offline provider tests cover determinism, vector "
+               "normalisation, extractive citation markers, sentence composition and verb agreement, summary breadth "
+               "selection, thesaurus query expansion, and abstention on missing evidence. PDF upload tests build "
                "a tiny valid PDF in memory and cover extraction, title/metadata, content-addressed doc ids, size/page/"
                "scanned-text rejection, profile mismatch, and the unchanged-upload zero-embedding path.", body))
 story.append(PageBreak())
