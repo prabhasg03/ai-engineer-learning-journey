@@ -1,0 +1,127 @@
+==============================================================================
+TOPIC 35 - CONTEXT BUDGET LAB (PROMPT -> CONTEXT ENGINEERING)
+==============================================================================
+
+1. Scenario and window budget
+   scenario: Lumen Cloud support agent, account acct-8841 (Acme Logistics)
+   hard window budget: 8192 tokens
+   input price: $0.0030/1K tokens; output price: $0.0150/1K tokens
+   fixed answer length: 24 tokens
+   latency estimate: 80 ms + 120 ms/1K input + 12 ms/output token
+   eval queries: 10
+
+   rate-limit         What is the API rate limit for Acme's Scale plan project?
+   sla-credit-window  How long does Acme have to file an SLA credit request after an incident?
+   renewal-date       When does Acme's contract renew?
+   usage-overage      How much usage is over Acme's included allowance this month?
+   key-rotation-grace How long is Acme's old API key valid after rotation?
+   dpa-signed         Was Acme's DPA addendum signed, and on what date?
+   active-users       How many active users does Acme have?
+   data-region        Which city stores Acme's primary data?
+   uptime-sla         What uptime SLA applies to Acme's plan?
+   open-ticket        Which ticket is open for Acme and at what severity?
+
+2. Window inventory: prompt-only mindset vs context-engineered curation
+   same task: rate-limit - What is the API rate limit for Acme's Scale plan project?
+   component           stuffed   share       cost    curated   share       cost
+   system_prompt          1022   20.9% $ 0.00307         82   32.8% $ 0.00025
+   tool_schemas            881   18.0% $ 0.00264         18    7.2% $ 0.00005
+   message_history         591   12.1% $ 0.00177        105   42.0% $ 0.00032
+   retrieved_docs         1965   40.1% $ 0.00590         32   12.8% $ 0.00010
+   tool_results            425    8.7% $ 0.00128          0    0.0% $ 0.00000
+   question                 13    0.3% $ 0.00004         13    5.2% $ 0.00004
+   TOTAL                  4897   59.8% $ 0.01469        250    3.1% $ 0.00075
+   prompt-only mindset: the system prompt is 1022 tokens (20.9% of the window); the other 3875 tokens are uncurated payload.
+   context-engineered: 250 tokens total, 7942 tokens of headroom, 19.6x smaller.
+
+3. Attention budget and context rot (softmax over positions)
+   prior(x) = 0.5*exp(-x/0.18) + 0.5*exp(-(1-x)/0.18), logit = 1.0*ln(prior) + signal
+   needle span: 6 tokens with signal +6.0; recall when attention >= 0.25
+     fill  fill%  depth recall  middle attn  mean attn
+      512   6.2%    11/11            0.6214     0.7851
+     1024  12.5%    11/11            0.4506     0.6573
+     2048  25.0%    11/11            0.2907     0.5054
+     3072  37.5%     8/11            0.2146     0.4145
+     4096  50.0%     8/11            0.1701     0.3528
+     5120  62.5%     6/11            0.1409     0.3077
+     6144  75.0%     6/11            0.1202     0.2732
+     7168  87.5%     4/11            0.1048     0.2458
+     7680  93.8%     4/11            0.0985     0.2341
+     8192 100.0%     4/11            0.0929     0.2235
+   every row is at or below the 8192-token hard limit; depth recall falls from 11/11 to 4/11 as fillers dilute attention.
+
+4. Position effects: primacy, recency, lost in the middle (fill=7680)
+    depth  start  attention  recalled  shape
+     0.05    384     0.4012        OK  ################
+     0.10    768     0.3377        OK  ##############
+     0.20   1536     0.2303      MISS  #########
+     0.30   2304     0.1552      MISS  ######
+     0.40   3072     0.1123      MISS  ####
+     0.50   3840     0.0985      MISS  ####
+     0.60   4607     0.1125      MISS  ####
+     0.70   5375     0.1556      MISS  ######
+     0.80   6143     0.2309      MISS  #########
+     0.90   6911     0.3384        OK  ##############
+     0.95   7295     0.4020        OK  ################
+   edge mean attention (4 depths): 0.3698; middle mean (5 depths): 0.1268
+
+5. Curated vs stuffed: per-query results
+   query              stuf   tok   attn   cur    tok   attn      cost     ms
+   rate-limit         MISS  4897   0.18   OK     250   0.89 $0.00111  398.0
+   sla-credit-window  MISS  4899   0.16   OK     262   0.93 $0.00115  399.4
+   renewal-date       OK    4891   0.37   OK     228   0.94 $0.00104  395.4
+   usage-overage      OK    4896   0.41   OK     235   0.93 $0.00106  396.2
+   key-rotation-grace MISS  4896   0.18   OK     253   0.94 $0.00112  398.4
+   dpa-signed         MISS  4895   0.15   OK     232   0.84 $0.00106  395.8
+   active-users       MISS  4892   0.18   OK     230   0.85 $0.00105  395.6
+   data-region        MISS  4892   0.21   OK     243   0.94 $0.00109  397.2
+   uptime-sla         MISS  4893   0.11   OK     256   0.88 $0.00113  398.7
+   open-ticket        OK    4895   0.58   OK     233   0.95 $0.00106  396.0
+
+6. Summary: correctness, tokens, cost, latency
+   metric                      stuffed      curated    ratio
+   answer correct                3/10        10/10          
+   accuracy                      30.0%       100.0%    3.33x
+   tokens per query             4894.6        242.2   20.21x
+   total tokens                  48946         2422         
+   max window fill               59.8%         3.2%         
+   total cost             $    0.15044 $    0.01087   13.84x
+   cost per query         $    0.01504 $    0.00109   13.84x
+   cost per correct       $    0.05015 $    0.00109   46.15x
+   latency per query          955.4 ms     397.1 ms    2.41x
+   all windows within budget: stuffed=True, curated=True
+
+7. Curation levers: token savings across all queries
+   component           stuffed  curated    saved  saved%  lever
+   system_prompt         10220      820     9400   92.0%  trim verbose prompt to essential rules
+   tool_schemas           8810      183     8627   97.9%  shortlist 3 of 12 tools and use terse schemas
+   message_history        5910     1050     4860   82.2%  compact stale turns into pinned facts + last 2 turns
+   retrieved_docs        19650      181    19469   99.1%  prune to the high-signal doc excerpt
+   tool_results           4250       82     4168   98.1%  keep only relevant calls and one-line summaries
+   question                106      106        0    0.0%  unchanged
+   TOTAL                 48946     2422    46524   95.1%
+
+8. Layer-stack map: prompt -> context -> harness -> loop
+   [1] PROMPT  (owner: prompt author / product)
+       scope:    What the model is asked to do: role, rules, answer contract, tone.
+       artifact: system prompt + JSON answer schema (answer, sources, missing_evidence)
+       if ignored: A polished prompt over a polluted window still misses middle evidence.
+   [2] CONTEXT  (owner: context engineer / retrieval + memory pipeline)
+       scope:    Which tokens from every source occupy the window at this inference, and where.
+       artifact: budgeted window plan: per-component token caps, pruning, ordering, needle placement
+       if ignored: Context rot, filler dilution, stale facts, budget spill, lost-in-the-middle.
+   [3] HARNESS  (owner: agent / platform engineer)
+       scope:    What tools exist, what their schemas cost, what results return, how results are cleared or compacted, permissions.
+       artifact: tool shortlist, terse schemas, trimmed result summaries, compaction and clearing hooks
+       if ignored: Schema bloat, raw payload dumps, stale tool output, over-broad tool permissions.
+   [4] LOOP  (owner: orchestration / system owner)
+       scope:    When to retrieve again, compact, reset, stop, or escalate across turns and tool calls.
+       artifact: loop policy: per-iteration budget check, iteration cap, compaction trigger, context reset with handoff notes
+       if ignored: Unbounded window growth, repeated stale context, no reset path, runaway cost.
+
+9. Takeaways
+   - prompt-only mindset spends 1022 tokens on the prompt and leaves 3875 tokens of uncurated payload.
+   - attention recall drops from 11/11 at 512 tokens to 4/11 at 8192 tokens; the hard limit is never exceeded.
+   - at 7680 tokens, edge depth mean attention is 0.3698 versus 0.1268 in the middle.
+   - curated answers 10/10 versus 3/10 for stuffed, at 20.2x fewer tokens and 13.8x lower cost.
+==============================================================================

@@ -1,0 +1,177 @@
+==============================================================================
+TOPIC 37 - JUST-IN-TIME RETRIEVAL AND PROGRESSIVE DISCLOSURE LAB
+==============================================================================
+
+1. Workspace and metadata
+   documents: 12   corpus tokens: 5114   context budget: 2400
+   path                              kind  tokens  updated     summary
+   builds/ci-run-8841.txt            log     1581  2026-11-08  CI run 8841 build log for release 2026.11 (l
+   config/feature_flags.yaml         yaml      11  2026-11-24  Feature flag defaults for checkout and ledge
+   config/retention.json             json       8  2026-11-25  Data retention settings for ledger and audit
+   docs/architecture.md              md        29  2026-11-28  Service map and checkout request path
+   docs/glossary.md                  md        29  2026-11-22  Glossary of reliability terms used in runboo
+   docs/oncall.md                    md        42  2026-11-26  On-call rotation and escalation policy
+   docs/security.md                  md        26  2026-11-20  Access control and credential lifecycle note
+   exports/usage-2026-10.csv         csv     1078  2026-11-10  Daily pipeline request counts by team for Oc
+   logs/gateway-2026-11.log          log     2223  2026-11-16  Gateway access log for November 2026 (large)
+   notes/2026-10-planning.md         md        31  2026-11-15  Q4 planning notes and migration freeze windo
+   runbooks/incident-042.md          md        29  2026-11-18  Incident 042 timeline and follow-up actions
+   tables/latency-budget.csv         csv       27  2026-11-01  Per-endpoint p95 latency budgets in millisec
+   every document carries path, kind, size_tokens, updated, and a one-line summary
+
+2. STUFF: one-shot context assembly (newest first, cut at budget)
+   corpus tokens: 5114   budget: 2400   loaded: 2397 (46.9% of corpus)
+   documents fully loaded: 7   partially loaded: 1   omitted: 4
+   partial: logs/gateway-2026-11.log
+   omitted: notes/2026-10-planning.md, exports/usage-2026-10.csv, builds/ci-run-8841.txt, tables/latency-budget.csv
+   arch-lookup        OK   evidence  ans='Checkout requests are routed through gateway t'
+   oncall-handoff     OK   evidence  ans='The on-call rotation handoff happens every Mon'
+   retention-days     OK   evidence  ans='  "ledger_retention_days": 400,'
+   flag-default       OK   evidence  ans='checkout_v2_enabled: false'
+   security-tokens    OK   evidence  ans='Access tokens expire after 15 minutes.'
+   incident-cause     OK   evidence  ans='Root cause of incident 042: connection pool ex'
+   latency-budget     MISS TRUNCATED ans='Checkout requests are routed through gateway t'
+   gateway-retry      OK   evidence  ans='2026-11-16T04:07:55Z WARN gateway retry_budget'
+   usage-requests     MISS TRUNCATED ans='Checkout requests are routed through gateway t'
+   ci-canary          MISS TRUNCATED ans='(no matching evidence)'
+   multi-retry-tokens OK   evidence  ans='2026-11-16T04:07:55Z WARN gateway retry_budget'
+   multi-usage-freeze MISS TRUNCATED ans='Checkout requests are routed through gateway t'
+   correct: 8/12   evidence present: 8/12   truncation rate: 33.3%
+   context tokens/query: 2397   tool calls: 0   round trips: 1   cost/query: $0.00815   latency/query: 971.4 ms
+
+3. JIT tools: filesystem exploration as the canonical pattern
+   policy per subquery: search -> pick top pointer -> read slice around it -> extract best line -> cite path:line
+   then one final answer turn; a multi-part question repeats per subquery
+
+   a) list_dir(prefix='logs/', level='L0')  metadata only
+      DIR prefix=logs/ entries=1 level=L0
+      logs/gateway-2026-11.log | log | size_tok=2223 | updated=2026-11-16
+      tokens=19  payload_exposed=no
+
+   b) list_dir(prefix='config/', level='L1')  metadata + summaries
+      DIR prefix=config/ entries=2 level=L1
+      config/feature_flags.yaml | yaml | size_tok=11 | updated=2026-11-24 | summary="Feature flag defaults for checkout and ledger sync"
+      config/retention.json | json | size_tok=8 | updated=2026-11-25 | summary="Data retention settings for ledger and audit stores"
+      tokens=45
+
+   c) grep(pattern='retry_budget_ms')  file+line pointers, short excerpts
+      GREP pattern="retry_budget_ms" prefix=. matches=1 shown=1
+      logs/gateway-2026-11.log:71 5014c7fb: 2026-11-16T04:07:55Z WARN gateway retry_budget_ms=2500 exhausted attempts=3 route=/v1/checkout request_id=req-0097
+      tokens=33  hits=1
+
+   d) search(query=gateway question, k=3)  top-k pointers + snippets
+      SEARCH query="What is the gateway retry_budget_ms?" k=3
+      HIT 1 logs/gateway-2026-11.log:71 score=5.904 version=5014c7fb snippet="2026-11-16T04:07:55Z WARN gateway retry_budget_ms=2500 exhausted attempts=3 route=/v1/checkout request_id=req-0097"
+      HIT 2 tables/latency-budget.csv:2 score=2.101 version=621760d4 snippet="checkout,gateway,120,platform"
+      HIT 3 logs/gateway-2026-11.log:1 score=2.005 version=5014c7fb snippet="# gateway access log 2026-11"
+      tokens=77
+
+   e) expand_pointer(pointer) -> read_section bounded slice
+      READ path=logs/gateway-2026-11.log offset=69 limit=5 lines=69-73 of 90 tokens_shown=118 doc_tokens=2223 truncated=true next_offset=74 version=5014c7fb
+      69: 2026-11-14T21:03:57Z INFO gateway request completed status=503 latency_ms=199 route=/v1/items zone=us-east-1 bytes=493 request_id=req-0069
+      70: 2026-11-15T22:10:10Z INFO gateway request completed status=200 latency_ms=20 route=/v1/items zone=us-east-1 bytes=590 request_id=req-0070
+      71: 2026-11-16T04:07:55Z WARN gateway retry_budget_ms=2500 exhausted attempts=3 route=/v1/checkout request_id=req-0097
+      72: 2026-11-17T00:24:36Z INFO gateway request completed status=200 latency_ms=42 route=/v1/items zone=us-east-1 bytes=784 request_id=req-0072
+      73: 2026-11-18T01:31:49Z INFO gateway request completed status=200 latency_ms=53 route=/v1/items zone=us-east-1 bytes=881 request_id=req-0073
+      tokens=149  payload_tokens=118  doc_tokens=2223  truncated=True
+
+   f) head(path, n=3)  same pointer metadata, first three lines
+      READ path=logs/gateway-2026-11.log offset=1 limit=3 lines=1-3 of 90 tokens_shown=55 doc_tokens=2223 truncated=true next_offset=4 version=5014c7fb
+      1: # gateway access log 2026-11
+      2: 2026-11-03T02:14:26Z INFO gateway request completed status=200 latency_ms=32 route=/v1/items zone=us-east-1 bytes=294 request_id=req-0002
+      3: 2026-11-04T03:21:39Z INFO gateway request completed status=503 latency_ms=43 route=/v1/items zone=us-east-1 bytes=391 request_id=req-0003
+      tokens=84
+
+4. Progressive disclosure levels: metadata -> summaries -> payload
+   level                                        base 12 docs        500-doc workspace
+   L0 metadata (path,kind,size,date)      130 tok ( 10.8/doc)       5498 tok (  11.0/doc)
+   L1 metadata + one-line summary         231 tok ( 19.2/doc)       9991 tok (  20.0/doc)
+   L2 full payload (stuff target)        5114 tok (426.2/doc)      62576 tok ( 125.2/doc)
+   L0 is 2.5% of L2 (base) and 8.8% of L2 (500 docs); L1 is 16.0% of L2 (500 docs)
+   whole 500-doc metadata listing (L1, 9991 tokens) costs about 2.0 base-corpus payloads
+
+   pointer expansion for the gateway question (subquery: 'What is the gateway retry_budget_ms?')
+   list_dir(L0, prefix='logs/')=19 tok  ->  search(k=1)=41 tok  ->  expand_pointer=149 tok  ->  total=209 tok
+   full file payload=2223 tok  ->  chain is 10.6x smaller than reading the file
+      SEARCH query="What is the gateway retry_budget_ms?" k=1
+      HIT 1 logs/gateway-2026-11.log:71 score=5.904 version=5014c7fb snippet="2026-11-16T04:07:55Z WARN gateway retry_budget_ms=2500 exhausted attempts=3 route=/v1/checkout request_id=req-0097"
+      READ path=logs/gateway-2026-11.log offset=69 limit=5 lines=69-73 of 90 tokens_shown=118 doc_tokens=2223 truncated=true next_offset=74 version=5014c7fb
+      69: 2026-11-14T21:03:57Z INFO gateway request completed status=503 latency_ms=199 route=/v1/items zone=us-east-1 bytes=493 request_id=req-0069
+      70: 2026-11-15T22:10:10Z INFO gateway request completed status=200 latency_ms=20 route=/v1/items zone=us-east-1 bytes=590 request_id=req-0070
+      71: 2026-11-16T04:07:55Z WARN gateway retry_budget_ms=2500 exhausted attempts=3 route=/v1/checkout request_id=req-0097
+      72: 2026-11-17T00:24:36Z INFO gateway request completed status=200 latency_ms=42 route=/v1/items zone=us-east-1 bytes=784 request_id=req-0072
+      73: 2026-11-18T01:31:49Z INFO gateway request completed status=200 latency_ms=53 route=/v1/items zone=us-east-1 bytes=881 request_id=req-0073
+
+5. Per-question comparison (base workspace, budget 2400, round trip 450 ms)
+   name               kind   s_tok s_ok  s_cost   s_ms  j_tok calls rt j_ok  j_cost   j_ms
+   arch-lookup        small  2397 OK   $0.00815  971.4    112     2  3 OK   $0.00170 1718.6
+   oncall-handoff     small  2397 OK   $0.00815  971.4    127     2  3 OK   $0.00174 1719.8
+   retention-days     small  2397 OK   $0.00815  971.4     80     2  3 OK   $0.00160 1716.0
+   flag-default       small  2397 OK   $0.00815  971.4     64     2  3 OK   $0.00155 1714.7
+   security-tokens    small  2397 OK   $0.00815  971.4    116     2  3 OK   $0.00171 1718.9
+   incident-cause     small  2397 OK   $0.00815  971.4    105     2  3 OK   $0.00167 1718.0
+   latency-budget     small  2397 MISS $0.00815  971.4    122     2  3 OK   $0.00173 1719.4
+   gateway-retry      large  2397 OK   $0.00815  971.4    226     2  3 OK   $0.00204 1727.7
+   usage-requests     large  2397 MISS $0.00815  971.4    130     2  3 OK   $0.00175 1720.0
+   ci-canary          large  2397 MISS $0.00815  971.4    155     2  3 OK   $0.00183 1722.0
+   multi-retry-tokens multi  2397 OK   $0.00815  971.4    342     4  5 OK   $0.00279 2667.0
+   multi-usage-freeze multi  2397 MISS $0.00815  971.4    242     4  5 OK   $0.00249 2659.0
+   totals: STUFF tokens=28764 cost=$0.09781 correct=8/12
+           JIT   tokens=1821 cost=$0.02258 correct=12/12 evidence_hit=12/12 pointer_ok=12/12
+   JIT reads 93.7% fewer context tokens (15.8x less) and costs 4.3x less
+
+6. Tool calls and round trips
+   calls by tool: read_section=14, search=14   total=28
+   questions by tool-call count: 2 calls=10, 4 calls=2   (single-part = 1 search + 1 read; multi-part = twice that)
+   JIT avg tool calls/query=2.33   avg round trips/query=3.33   STUFF round trips/query=1   JIT extra round trips=2.33
+   one gateway read returned 149 output tokens (118 payload + header) instead of the 2223-token file
+
+7. Cost and latency model
+   base_prompt=120 tok  answer=40 tok  input=$0.003/1k tok  output=$0.015/1k tok  tool_call=$0.0002
+   round_trip=450 ms  tool_exec=15 ms  prefill=0.08 ms/tok  decode=8.0 ms/tok
+   cost = (base_prompt + context_tokens)/1000 * input_rate + tool_calls * tool_call_cost + answer/1000 * output_rate
+   latency = round_trips * round_trip_ms + input_tokens * prefill_ms + answer * decode_ms + tool_calls * tool_exec_ms
+   STUFF cost/correct=$0.01223   JIT cost/correct=$0.00188   ratio=6.50x
+   latency SLO 1000 ms: STUFF 971.4 ms -> PASS   JIT 1876.7 ms -> FAIL
+
+8. Corpus size sweep (context budget 2400, round trip 450 ms)
+   a) tokens and accuracy
+   docs probes corpus_tok loaded_tok stuff_ok trunc%  jit_ok jit_tok_avg jit_calls
+      5      4       2313       2360     4/4     0.0%     4/4        136.5      2.00
+     20     12       6056       2376     6/12   50.0%    12/12       156.2      2.33
+    100     12      15476       2384     0/12  100.0%    12/12       156.2      2.33
+    500     12      62576       2394     0/12  100.0%    12/12       156.2      2.33
+   b) cost, latency, and the latency break-even round-trip time
+   docs stuff_cost jit_cost stuff_ms jit_ms winner rt_breakeven_ms
+      5   $0.00804 $0.00177   968.4  1720.5  STUFF      73.94
+     20   $0.00809 $0.00190   969.7  1877.1  STUFF      61.11
+    100   $0.00811 $0.00190   970.3  1877.1  STUFF      61.38
+    500   $0.00814 $0.00190   971.1  1877.1  STUFF      61.73
+   size 5 = small workspace (4 probes, 2313 corpus tokens, fits budget); sizes 20/100/500 = 12 anchor docs + fillers (12 probes)
+   at size 5 stuffing answers all probes with 1 round trip and lower latency; JIT reads fewer tokens but pays 3 round trips
+
+9. Round-trip latency sweep on the base workspace
+   round_trip_ms  STUFF_ms  JIT_ms  faster
+              25     546.4   460.1  JIT
+             100     621.4   710.1  STUFF
+             250     771.4  1210.1  STUFF
+             450     971.4  1876.7  STUFF
+             900    1421.4  3376.7  STUFF
+            1800    2321.4  6376.7  STUFF
+   break-even round trip = 62.0 ms: below it JIT's smaller prefill wins on latency, above it STUFF's single round trip wins
+   latency-critical path (SLO 1000 ms): STUFF passes at 971.4 ms; JIT misses at 1876.7 ms even though it reads 15.8x fewer tokens
+
+10. Decision rule
+   STUFF when: corpus fits the budget (stable, small), or the path is
+               latency-critical and one round trip matters more than tokens.
+   JIT   when: corpus is large or grows, relevance is sparse (1-2 docs
+               answer the question), or token cost dominates the SLO.
+   HYBRID:    preload a small stable core; expose the long tail through
+               list/search/grep/read tools so the model expands only what it needs.
+
+11. Bridge to agentic RAG (topic 43)
+   the search tool used above is retrieval as a callable tool; agentic RAG
+   lets the model choose queries, inspect pointers, and expand on demand.
+   JIT retrieval is the context policy; agentic RAG is the agent loop around it.
+
+==============================================================================

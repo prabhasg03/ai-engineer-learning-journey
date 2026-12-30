@@ -1,0 +1,139 @@
+==============================================================================
+TOPIC 36 - COMPACTION, TOOL-RESULT CLEARING, AND CONTEXT RESETS LAB
+==============================================================================
+
+1. Transcript and token accounting
+   turns: 19 (task A) + 6 (task B) = 25
+   roles: {'user': 5, 'assistant': 12, 'tool': 8}
+   tracked facts: 18 (task A=13, task B=5)
+   fact kinds: {'goal': 1, 'constraint': 4, 'id': 5, 'decision': 4, 'preference': 1, 'open_task': 3}
+   tool results: 8 (refetchable 6, non-refetchable 2)
+   raw tokens: task A=2362, task B=384, full run=2746
+   window budget: 1200 tokens; compact threshold: 0.75 (900 tokens)
+   raw utilization: task A=196.8%, full run=228.8%
+   token proxy: ceil(chars/4) per message text + 4 tokens per message
+
+2. Compaction: naive vs tuned recall-first summary (task A)
+   variant    tokens   saved  reduction  facts  recall  precision  hallucinated
+   raw         2362       0      0.0%  13/13    1.00        n/a             0
+   naive        180    2182     92.4%   4/13    0.31       1.00             0
+   tuned        283    2079     88.0%  13/13    1.00       1.00             0
+   naive compacted = summary 77 tok + 4 recent turns 103 tok
+   tuned compacted = summary 180 tok + 4 recent turns 103 tok
+   tuned dropped 2079 of 2362 tokens (88.0%); older chatter kept: False; recent-turn chatter kept: True
+   lost under naive (9 facts): $2,500, Never share internal runbook links, ending 4417, TKT-88231, ACCT-90412, INV-2026-0317, RF-5521, $1,840.00, SAML certificate
+   survival by kind:
+      kind        facts  naive  tuned
+      goal            1      1      1
+      constraint      3      0      3
+      id              4      0      4
+      decision        2      0      2
+      preference      1      1      1
+      open_task       2      2      2
+   tuned summary text:
+      SUMMARY (tuned recall-first): goal, constraints, decisions, IDs, preferences, open tasks kept; chatter dropped.
+      [goal] We need to restore SSO access and issue a refund for the duplicate March invoice.
+      [constraint] Before you process anything: the refund must go back to the original card ending 4417, and the cap is $2,500; anything above that needs finance approval.
+      [constraint] Also, never share internal runbook links or call records with the customer.
+      [decision] Refund RF-5521 is approved for $1,840.00 with approval code APR-77Q2.
+      [decision] Next I will reset the SAML certificate for tenant northwind-prod to fix the SSO login failure.
+      [id] TKT-88231, ACCT-90412, INV-2026-0317, RF-5521, APR-77Q2
+
+3. Tool-result clearing and re-fetch (task A)
+   call    tool                    refetch  action       before  after  saved
+   tc-001  lookup_account          yes      cleared        401     47    354
+   tc-002  get_invoice             yes      cleared        304     47    257
+   tc-003  list_tickets            yes      cleared        356     46    310
+   tc-004  confirm_refund          no       protected       67     67      0
+   tc-005  get_sso_config          yes      cleared        423     47    376
+   tc-006  reset_saml_certificate  no       protected       79     79      0
+   tc-007  search_runbook          yes      kept-recent    320    320      0
+   totals: 2362 -> 1065 tokens, saved 1297 (54.9%)
+   cleared: tc-001, tc-002, tc-003, tc-005
+   kept recent refetchable: tc-007
+   protected non-refetchable: tc-004, tc-006
+   placeholder: [cleared tool_result call_id=tc-002 tool=get_invoice args={"invoice_id":"INV-2026-0317"} at=2026...
+   re-fetch tc-002 (get_invoice): placeholder 47 tok -> restored 304 tok; exact payload match: True
+   non-refetchable preserved verbatim: tc-004 (confirm_refund), tc-006 (reset_saml_certificate); re-fetch refused: True
+
+4. Structured note-taking / agentic memory
+   notes in external store: 4; store tokens: 162; window cost while stored: 0
+   query                                         pulled note     tokens  facts hit
+   What is the refund settlement status?        note-refund         45  2/2
+   Did the SSO SAML certificate reset complete? note-sso            44  2/2
+   What are the customer contact preferences?   note-prefs          37  2/2
+   What is in the renewal quote for the seats?  note-renewal        36  2/2
+   irrelevant query "What should we order for lunch?": pulled 0 notes, 0 tokens
+   hard reset (empty window): without notes 0/8 facts; with notes 8/8 facts at 162 pulled tokens
+
+5. Context reset vs compaction, and context anxiety (task A)
+   strategy             tokens  facts  reasks  contradict  pref_viol  events  continuity
+   raw transcript         2362  13/13       0           0          0       0  verbatim history
+   compaction naive        180   4/13       1           1          0       2  summary + 4 recent turns
+   compaction tuned        283  13/13       0           0          0       0  summary + 4 recent turns
+   reset + handoff         253  13/13       0           0          0       0  handoff only (clean slate)
+   reset + thin handoff     37   1/13       1           1          1       3  goal only (clean slate)
+   handoff fields: {'goal': 1, 'constraints': 2, 'decisions': 2, 'open_tasks': 2, 'artifacts': 5, 'user_preferences': 1}; missing: none; handoff tokens: 253
+   handoff vs tuned compaction tokens: 253 vs 283
+   anxiety [compaction naive] wasted_tokens=40, events=['reask: asks for an account ID already given as ACCT-90412', 'contradict: reopens the approved $1,840.00 refund']
+   anxiety [reset + thin handoff] wasted_tokens=54, events=['reask: asks for an account ID already given as ACCT-90412', 'contradict: reopens the approved $1,840.00 refund', 'preference: proposes a callback despite email-updates preference']
+
+6. Symptom-to-primitive policy chooser
+   whole-window growth           -> compaction History itself is too large. Summarise older turns, keep
+                                               recent turns verbatim, and restart from summary + recent.
+                                               Lossy by design: tune the summary prompt recall-first, then
+                                               precision.
+   bulky re-fetchable tool results -> clearing   The record of the call matters; the payload can be fetched
+                                               again. Replace the stale result with a pointer (tool, args,
+                                               time, ref) and never clear one-time side effects.
+   cross-session persistence     -> notes      The window is ephemeral across sessions. Write durable facts
+                                               to an external note store and pull only the relevant notes
+                                               back in.
+   stale failed attempts         -> clearing   Dead-end attempts and superseded results crowd the window and
+                                               invite repeats. Replace them with a one-line record of what
+                                               failed and why.
+   task boundary                 -> reset      A finished task leaves stale details behind. Start a clean
+                                               window from a structured handoff: goal, constraints,
+                                               decisions, open tasks, artifacts, user preferences.
+   sustained growth across tasks -> hybrid     No single primitive holds over a long session. Clear stale
+                                               tool results every step, compact near the threshold, and reset
+                                               at task boundaries with a handoff.
+
+7. Hybrid policy over the scripted two-task run
+   config: budget=1200, threshold=0.75 (900 tokens), keep_recent=4, keep_last_tool_results=2, reset at task boundary
+   step task turn role        no-policy      over   hybrid         events
+                                    tokens   util         tokens   util
+      1 A       1 user          67   5.6%  ok       67   5.6%  
+      2 A       2 assistant     95   7.9%  ok       95   7.9%  
+      3 A       3 tool         496  41.3%  ok      496  41.3%  
+      4 A       4 assistant    530  44.2%  ok      530  44.2%  
+      5 A       5 tool         834  69.5%  ok      834  69.5%  
+      6 A       6 assistant    862  71.8%  ok      862  71.8%  
+      7 A       7 tool        1218 101.5%  OVER    864  72.0%  clear:tc-001
+      8 A       8 user        1280 106.7%  OVER    815  67.9%  compact:926->815
+      9 A       9 assistant   1306 108.8%  OVER    841  70.1%  
+     10 A      10 tool        1373 114.4%  OVER    651  54.2%  clear:tc-002
+     11 A      11 assistant   1418 118.2%  OVER    696  58.0%  
+     12 A      12 tool        1841 153.4%  OVER    809  67.4%  clear:tc-003
+     13 A      13 tool        1920 160.0%  OVER    888  74.0%  
+     14 A      14 assistant   1939 161.6%  OVER    697  58.1%  compact:907->697
+     15 A      15 tool        2259 188.2%  OVER    641  53.4%  clear:tc-005
+     16 A      16 assistant   2301 191.8%  OVER    683  56.9%  
+     17 A      17 user        2326 193.8%  OVER    708  59.0%  
+     18 A      18 assistant   2338 194.8%  OVER    720  60.0%  
+     19 A      19 assistant   2362 196.8%  OVER    744  62.0%  
+     20 B      20 user        2417 201.4%  OVER    308  25.7%  reset:prev=744,handoff=253
+     21 B      21 assistant   2438 203.2%  OVER    329  27.4%  
+     22 B      22 tool        2676 223.0%  OVER    567  47.2%  
+     23 B      23 assistant   2701 225.1%  OVER    592  49.3%  
+     24 B      24 user        2733 227.8%  OVER    624  52.0%  
+     25 B      25 assistant   2746 228.8%  OVER    637  53.1%  
+   no-policy: max 2746 tokens (228.8%), overflow steps 19/25, final 2746, compactions 0, resets 0, cleared 0, facts 18/18
+   hybrid:    max 888 tokens (74.0%), overflow steps 0/25, final 637 (53.1% of budget), compactions 2, resets 1, cleared 4, facts 18/18
+   reset at task boundary: 744 tokens before -> 253 token handoff; hybrid final vs no-policy final: 637 vs 2746 tokens (-76.8%)
+
+   Rule of thumb: clear stale re-fetchable results first, compact when the window
+   itself grows, reset at task boundaries with a structured handoff, and keep
+   cross-session facts in notes so they survive any reset.
+
+==============================================================================
