@@ -1,0 +1,233 @@
+==============================================================================
+TOPIC 38 - THE AGENT LOOP LAB (offline deterministic simulation)
+==============================================================================
+
+1. Task environment, tools, and placeholder prices
+   task: What is the total annual cost for 12 seats of the Atlas plan after the Northwind partner discount?
+   expected answer: 2448 USD
+   corpus: 4 documents (search_docs returns top 2 by term overlap)
+     doc:atlas-pricing  The Atlas plan list price is 240 USD per seat per year.
+     doc:atlas-setup    Atlas onboarding includes a one-time setup fee of 500 USD for annual plans.
+     doc:atlas-pilot    The Atlas pilot runs for 90 days and covers up to 5 seats.
+     doc:billing        Invoices are issued annually and are payable within 30 days.
+   records: 2 partner records (get_record returns JSON)
+     contoso-discount   {"discount_percent": 10, "partner": "Contoso", "record_id": "contoso-discount", "valid_until": "2026-06-30"}
+     northwind-discount {"discount_percent": 15, "partner": "Northwind", "record_id": "northwind-discount", "valid_until": "2026-12-31"}
+   tools (name -> schema from ToolRegistry.schema()):
+     calculator(expression)       safe arithmetic: + - * / // % ** only
+     finish(answer)               stop the loop with the final answer
+     get_record(record_id)        JSON record from the partner record store
+     search_docs(query)           top 2 snippets from the local corpus
+   prices (placeholder): input $0.003/1K tokens, output $0.015/1K tokens
+   completion reserve per model call: 40 tokens (worst-case output held back by the budget preflight)
+   token proxy: word runs plus single punctuation marks (system prompt = 22 tokens)
+
+2. The hand-rolled loop (abbreviated skeleton of run_agent)
+   messages = [Message('system', system_prompt), Message('user', task)]
+   while len(calls) < max_iterations:
+       prompt_tokens = messages_tokens(messages)
+       check = check_budget(budget, prompt_tokens, used_tokens, used_cost)
+       if not check.allowed:
+           terminal_state = 'budget_exhausted'; break     # before the call
+       response = policy(messages, state)                 # think
+       completion_text = response.completion_text()
+       record_call(prompt_tokens, completion_text)        # tokens + cost
+       if response.kind == 'final_answer':
+           messages.append(Message('assistant', completion_text))
+           terminal_state = 'final_answer'; break
+       messages.append(Message('assistant', completion_text))  # act
+       result = registry.dispatch(tool, args)
+       messages.append(Message('tool', result.observation))    # observe
+       if result.terminal == 'final_answer':
+           terminal_state = 'final_answer'; answer = result.answer; break
+   else:
+       terminal_state = 'max_iterations'      # cap reached, no answer
+   # every call also appends think / act / observe events to the trace
+
+3. Trace: success (normal completion, final_answer)
+   scenario=success policy=solve_task_policy terminal=final_answer steps=4 tool_errors=0
+   step  1 think         prompt=45 completion=28 -> search_docs
+   step  1 act           search_docs({"query":"atlas plan list price per seat"})
+   step  1 observe       [1] doc:atlas-pricing: The Atlas plan list price is 240 USD per s...
+   step  2 think         prompt=125 completion=25 -> get_record
+   step  2 act           get_record({"record_id":"northwind-discount"})
+   step  2 observe       {"discount_percent": 15, "partner": "Northwind", "record_id": "no...
+   step  3 think         prompt=194 completion=33 -> calculator
+   step  3 act           calculator({"expression":"240 * (100 - 15) / 100 * 12"})
+   step  3 observe       2448
+   step  4 think         prompt=235 completion=24 -> finish
+   step  4 act           finish({"answer":"2448 USD"})
+   step  4 observe       answer recorded: 2448 USD
+   step  4 stop          terminal=final_answer steps=4 tokens=709 cost=$0.003447
+   stop: finish tool accepted answer '2448 USD'
+
+   messages array after the run (10 messages)
+    1 system    -            You are a careful assistant. Use tools for facts and arithm...
+    2 user      -            What is the total annual cost for 12 seats of the Atlas pla...
+    3 assistant search_docs  {"tool":"search_docs","args":{"query":"atlas plan list pric...
+    4 tool      search_docs  [1] doc:atlas-pricing: The Atlas plan list price is 240 USD...
+    5 assistant get_record   {"tool":"get_record","args":{"record_id":"northwind-discoun...
+    6 tool      get_record   {"discount_percent": 15, "partner": "Northwind", "record_id...
+    7 assistant calculator   {"tool":"calculator","args":{"expression":"240 * (100 - 15)...
+    8 tool      calculator   2448
+    9 assistant finish       {"tool":"finish","args":{"answer":"2448 USD"}}
+   10 tool      finish       answer recorded: 2448 USD
+
+4. Trace: max_iterations (policy keeps searching, cap is 8 calls)
+   scenario=max_iterations policy=loop_search_policy terminal=max_iterations steps=8 tool_errors=0
+   step  1 think         prompt=45 completion=28 -> search_docs
+   step  1 act           search_docs({"query":"atlas plan list price per seat"})
+   step  1 observe       [1] doc:atlas-pricing: The Atlas plan list price is 240 USD per s...
+   step  2 think         prompt=125 completion=26 -> search_docs
+   step  2 act           search_docs({"query":"atlas onboarding setup fee"})
+   step  2 observe       [1] doc:atlas-setup: Atlas onboarding includes a one-time setup f...
+   step  3 think         prompt=206 completion=26 -> search_docs
+   step  3 act           search_docs({"query":"atlas pilot duration seats"})
+   step  3 observe       [1] doc:atlas-pilot: The Atlas pilot runs for 90 days and covers ...
+   step  4 think         prompt=284 completion=26 -> search_docs
+   step  4 act           search_docs({"query":"annual invoices payable terms"})
+   step  4 observe       [1] doc:billing: Invoices are issued annually and are payable wit...
+   step  5 think         prompt=360 completion=28 -> search_docs
+   step  5 act           search_docs({"query":"atlas plan list price per seat"})
+   step  5 observe       [1] doc:atlas-pricing: The Atlas plan list price is 240 USD per s...
+   step  6 think         prompt=440 completion=26 -> search_docs
+   step  6 act           search_docs({"query":"atlas onboarding setup fee"})
+   step  6 observe       [1] doc:atlas-setup: Atlas onboarding includes a one-time setup f...
+   step  7 think         prompt=521 completion=26 -> search_docs
+   step  7 act           search_docs({"query":"atlas pilot duration seats"})
+   step  7 observe       [1] doc:atlas-pilot: The Atlas pilot runs for 90 days and covers ...
+   step  8 think         prompt=599 completion=26 -> search_docs
+   step  8 act           search_docs({"query":"annual invoices payable terms"})
+   step  8 observe       [1] doc:billing: Invoices are issued annually and are payable wit...
+   step  9 stop          terminal=max_iterations: iteration cap of 8 model calls reached without a final answer
+   stop: iteration cap of 8 model calls reached without a final answer
+
+5. Trace: budget_tokens (token cap refuses the next model call)
+   scenario=budget_tokens policy=solve_task_policy terminal=budget_exhausted steps=2 tool_errors=0
+   step  1 think         prompt=45 completion=28 -> search_docs
+   step  1 act           search_docs({"query":"atlas plan list price per seat"})
+   step  1 observe       [1] doc:atlas-pricing: The Atlas plan list price is 240 USD per s...
+   step  2 think         prompt=125 completion=25 -> get_record
+   step  2 act           get_record({"record_id":"northwind-discount"})
+   step  2 observe       {"discount_percent": 15, "partner": "Northwind", "record_id": "no...
+   step  3 stop          terminal=budget_exhausted: next call needs 234 tokens (prompt 194 + reserve 40) but only 127 of 350 remain
+   stop: next call needs 234 tokens (prompt 194 + reserve 40) but only 127 of 350 remain
+
+6. Trace: budget_cost (dollar cap refuses the next model call)
+   scenario=budget_cost policy=solve_task_policy terminal=budget_exhausted steps=3 tool_errors=0
+   step  1 think         prompt=45 completion=28 -> search_docs
+   step  1 act           search_docs({"query":"atlas plan list price per seat"})
+   step  1 observe       [1] doc:atlas-pricing: The Atlas plan list price is 240 USD per s...
+   step  2 think         prompt=125 completion=25 -> get_record
+   step  2 act           get_record({"record_id":"northwind-discount"})
+   step  2 observe       {"discount_percent": 15, "partner": "Northwind", "record_id": "no...
+   step  3 think         prompt=194 completion=33 -> calculator
+   step  3 act           calculator({"expression":"240 * (100 - 15) / 100 * 12"})
+   step  3 observe       2448
+   step  4 stop          terminal=budget_exhausted: next call costs $0.001305 (prompt 235 + reserve 40) but only $0.000118 of the $0.0025 cost budget remains
+   stop: next call costs $0.001305 (prompt 235 + reserve 40) but only $0.000118 of the $0.0025 cost budget remains
+
+7. Trace: unknown_tool (error observation, then recovery)
+   scenario=unknown_tool policy=recover_unknown_tool_policy terminal=final_answer steps=5 tool_errors=1
+   step  1 think         prompt=45 completion=23 -> price_lookup
+   step  1 act           price_lookup({"sku":"atlas"})
+   step  1 observe-error error: unknown tool 'price_lookup'; available tools: calculator, ...
+   step  2 think         prompt=93 completion=28 -> search_docs
+   step  2 act           search_docs({"query":"atlas plan list price per seat"})
+   step  2 observe       [1] doc:atlas-pricing: The Atlas plan list price is 240 USD per s...
+   step  3 think         prompt=173 completion=25 -> get_record
+   step  3 act           get_record({"record_id":"northwind-discount"})
+   step  3 observe       {"discount_percent": 15, "partner": "Northwind", "record_id": "no...
+   step  4 think         prompt=242 completion=33 -> calculator
+   step  4 act           calculator({"expression":"240 * (100 - 15) / 100 * 12"})
+   step  4 observe       2448
+   step  5 think         prompt=283 completion=24 -> finish
+   step  5 act           finish({"answer":"2448 USD"})
+   step  5 observe       answer recorded: 2448 USD
+   step  5 stop          terminal=final_answer steps=5 tokens=969 cost=$0.004503
+   stop: finish tool accepted answer '2448 USD'
+
+8. Trace: malformed_args (error observation, then recovery)
+   scenario=malformed_args policy=recover_malformed_args_policy terminal=final_answer steps=5 tool_errors=1
+   step  1 think         prompt=45 completion=21 -> calculator
+   step  1 act           calculator({"expression":240})
+   step  1 observe-error error: calculator: expression must be a string
+   step  2 think         prompt=82 completion=28 -> search_docs
+   step  2 act           search_docs({"query":"atlas plan list price per seat"})
+   step  2 observe       [1] doc:atlas-pricing: The Atlas plan list price is 240 USD per s...
+   step  3 think         prompt=162 completion=25 -> get_record
+   step  3 act           get_record({"record_id":"northwind-discount"})
+   step  3 observe       {"discount_percent": 15, "partner": "Northwind", "record_id": "no...
+   step  4 think         prompt=231 completion=33 -> calculator
+   step  4 act           calculator({"expression":"240 * (100 - 15) / 100 * 12"})
+   step  4 observe       2448
+   step  5 think         prompt=272 completion=24 -> finish
+   step  5 act           finish({"answer":"2448 USD"})
+   step  5 observe       answer recorded: 2448 USD
+   step  5 stop          terminal=final_answer steps=5 tokens=923 cost=$0.004341
+   stop: finish tool accepted answer '2448 USD'
+
+9. Token growth and cost accounting
+   success: each model call re-sends the whole messages array
+   call  msgs  prompt  compl  cum_prompt  cum_total  call_cost   cum_cost   emits
+      1     2      45     28          45         73  $0.000555  $0.000555  search_docs
+      2     4     125     25         170        223  $0.000750  $0.001305  get_record
+      3     6     194     33         364        450  $0.001077  $0.002382  calculator
+      4     8     235     24         599        709  $0.001065  $0.003447  finish
+   prompt per call: 45 -> 235 (5.22x); cumulative prompt 599 vs flat 180 (3.33x)
+   cumulative cost $0.003447 = prompt $0.001797 + completion $0.001650
+   messages before each call: 2 -> 4 -> 6 -> 8
+
+   max_iterations: fixed search policy, cap 8, unlimited budget
+   call  prompt  compl  cum_prompt  cum_total  cum_cost
+      1      45     28          45         73  $0.000555
+      2     125     26         170        224  $0.001320
+      3     206     26         376        456  $0.002328
+      4     284     26         660        766  $0.003570
+      5     360     28        1020       1154  $0.005070
+      6     440     26        1460       1620  $0.006780
+      7     521     26        1981       2167  $0.008733
+      8     599     26        2580       2792  $0.010920
+   prompt per call: first=45 last=599 (13.31x); flat baseline 45*8=360; cumulative prompt=2580 (7.17x flat)
+   growth above flat = 2220 tokens = 0.5 * avg_delta(79.3) * n(8) * (n-1) = 2220.0: quadratic in the number of steps
+   cumulative tokens 2792, cost $0.010920 for a run that answered nothing
+
+10. Summary table
+   scenario        kind       terminal          steps  errs  prompt  compl  total   cost      answer    correct  exp_ok
+   success         success    final_answer          4     0     599    110    709  $0.003447  2448 USD  yes       yes
+   max_iterations  guardrail  max_iterations        8     0    2580    212   2792  $0.010920  -         no        yes
+   budget_tokens   guardrail  budget_exhausted      2     0     170     53    223  $0.001305  -         no        yes
+   budget_cost     guardrail  budget_exhausted      3     0     364     86    450  $0.002382  -         no        yes
+   unknown_tool    recovery   final_answer          5     1     836    133    969  $0.004503  2448 USD  yes       yes
+   malformed_args  recovery   final_answer          5     1     792    131    923  $0.004341  2448 USD  yes       yes
+   totals: 6 scenarios, 27 model calls, 2 tool errors, 6066 tokens, $0.026898
+
+11. Terminal states and outcomes
+   terminal final_answer     : 3  (clean success 1, recovery 2)
+   terminal max_iterations   : 1
+   terminal budget_exhausted : 2  (token cap 1, cost cap 1)
+   expectations met          : 6/6
+   final_answer runs correct : 3/3 (must be 3)
+   clean success scenarios   : 1 (the 'success' scenario only)
+   budget_tokens: used 223 of 350 tokens (remaining 127); is_success=False
+   budget_cost: used $0.002382 of $0.0025 (remaining $0.000118); is_success=False
+   exhaustion is never success: max_iterations and budget_exhausted runs have answer=None and is_success=False
+
+12. What frameworks hide (and what this lab keeps explicit)
+   component     hand-rolled here                       facade hides it as
+   messages      Message list, 4 roles                  conversation / state
+   tool schema   ToolSpec + ToolRegistry.schema()       @tool / JSON schema
+   dispatch      ToolRegistry.dispatch(name, args)      tool executor / node
+   loop          while len(calls) < max_iterations      agent.run() / Runner.run()
+   termination   final_answer | max_iterations |        max_turns / recursion_limit
+                 budget_exhausted
+   budget        Budget + check_budget per call         usually not built in
+   accounting    CallRecord prompt/completion/cost      usage object / trace
+   trace         TraceEvent think/act/observe/stop      callbacks / tracing hooks
+   facade        run_with_framework_shim(task, ...)     agent(task) -> result
+   budget preflight, applied BEFORE every model call:
+     tokens: prompt_tokens + completion_reserve <= max_tokens - used_tokens
+     cost:   used_cost + call_cost(prompt, reserve) <= max_cost_usd
+   facade check: run_with_framework_shim returns the same terminal, steps, answer, tokens, and tool errors as 'success': yes
+
+==============================================================================
